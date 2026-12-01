@@ -95,6 +95,8 @@ gpui::actions!(
         NewThreadInGroup,
         /// Toggles between the thread list and the thread history.
         ToggleThreadHistory,
+        /// Marks the selected thread as unread, or as read if it is already unread.
+        ToggleSelectedThreadUnread,
     ]
 );
 
@@ -923,6 +925,9 @@ pub struct Sidebar {
     /// Unread threads restored from the serialized state whose rows haven't
     /// been listed yet, typically because their project hasn't been restored.
     restored_unread_threads: HashSet<agent_ui::ThreadId>,
+    /// A thread marked unread while it was the active thread. Being active
+    /// doesn't clear its unread state until something else is activated.
+    unread_while_active: Option<agent_ui::ThreadId>,
     /// Threads whose subagent rows are expanded.
     expanded_subagent_threads: HashSet<agent_ui::ThreadId>,
     /// Keyed by the entity of each open conversation's root thread and of
@@ -1117,6 +1122,7 @@ impl Sidebar {
             show_recent_only: false,
             show_current_project_only: false,
             restored_unread_threads: HashSet::new(),
+            unread_while_active: None,
             expanded_subagent_threads: HashSet::new(),
             subagent_thread_subscriptions: HashMap::new(),
             hovered_thread_index: None,
@@ -1155,6 +1161,58 @@ impl Sidebar {
 
     fn serialize(&mut self, cx: &mut Context<Self>) {
         cx.emit(workspace::SidebarEvent::SerializeNeeded);
+    }
+
+    fn set_thread_unread(
+        &mut self,
+        thread_id: agent_ui::ThreadId,
+        unread: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let had_notifications = self.has_notifications(cx);
+        if unread {
+            self.contents.notified_threads.insert(thread_id);
+            let active_workspace = self.active_workspace(cx);
+            if self.is_active_thread_in_workspace(thread_id, active_workspace.as_ref()) {
+                self.unread_while_active = Some(thread_id);
+            }
+        } else {
+            self.contents.notified_threads.remove(&thread_id);
+            self.restored_unread_threads.remove(&thread_id);
+            if self.unread_while_active == Some(thread_id) {
+                self.unread_while_active = None;
+            }
+        }
+
+        // `update_entries` only serializes when the rebuild itself changes the
+        // unread threads, which it doesn't see here since the change came first.
+        self.update_entries(cx);
+        self.serialize(cx);
+        if had_notifications != self.has_notifications(cx)
+            && let Some(multi_workspace) = self.multi_workspace.upgrade()
+        {
+            multi_workspace.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn is_active_thread_in_workspace(
+        &self,
+        thread_id: agent_ui::ThreadId,
+        workspace: Option<&Entity<Workspace>>,
+    ) -> bool {
+        self.active_entry.as_ref().is_some_and(|entry| {
+            entry.is_active_thread(&thread_id) && workspace == Some(entry.workspace())
+        })
+    }
+
+    /// Ends the exemption of a thread marked unread while active once
+    /// something else is active, so that activating it again marks it read.
+    fn release_unread_while_active(&mut self, active_workspace: Option<&Entity<Workspace>>) {
+        if let Some(thread_id) = self.unread_while_active
+            && !self.is_active_thread_in_workspace(thread_id, active_workspace)
+        {
+            self.unread_while_active = None;
+        }
     }
 
     fn is_group_collapsed(&self, key: &ProjectGroupKey, cx: &App) -> bool {
@@ -1454,7 +1512,7 @@ impl Sidebar {
         if let Some(terminal_id) = panel.active_terminal_id() {
             self.active_entry = Some(ActiveEntry::Terminal {
                 terminal_id,
-                workspace: active_workspace,
+                workspace: active_workspace.clone(),
             });
         } else if let Some(thread_id) = panel.active_thread_id(cx) {
             let is_archived = ThreadMetadataStore::global(cx)
@@ -1468,10 +1526,14 @@ impl Sidebar {
                 self.active_entry = Some(ActiveEntry::Thread {
                     thread_id,
                     session_id,
-                    workspace: active_workspace,
+                    workspace: active_workspace.clone(),
                 });
             }
         }
+
+        // Panel events rebuild the entries later, possibly only after the
+        // marked thread has become active again.
+        self.release_unread_while_active(Some(&active_workspace));
 
         false
     }
@@ -1628,6 +1690,9 @@ impl Sidebar {
         let recent_cutoff = (self.show_recent_only && query.is_empty()).then(|| {
             Utc::now() - chrono::Duration::hours(i64::from(threads_sidebar_settings.recent_hours))
         });
+
+        self.release_unread_while_active(active_workspace.as_ref());
+        let unread_while_active = self.unread_while_active;
 
         let previous = mem::take(&mut self.contents);
 
@@ -2044,7 +2109,10 @@ impl Sidebar {
                         notified_threads.insert(thread.metadata.thread_id);
                     }
 
-                    if is_active_thread && !thread.is_background {
+                    if is_active_thread
+                        && !thread.is_background
+                        && unread_while_active != Some(thread.metadata.thread_id)
+                    {
                         notified_threads.remove(&thread.metadata.thread_id);
                     }
                 }
@@ -2088,6 +2156,7 @@ impl Sidebar {
 
                 if is_active
                     && let Some(ActiveEntry::Thread { thread_id, .. }) = self.active_entry.as_ref()
+                    && unread_while_active != Some(*thread_id)
                 {
                     notified_threads.remove(thread_id);
                 }
@@ -6344,6 +6413,26 @@ impl Sidebar {
         }
     }
 
+    fn toggle_selected_thread_unread(
+        &mut self,
+        _: &ToggleSelectedThreadUnread,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.selection else {
+            return;
+        };
+        let Some(ListEntry::Thread(thread)) = self.contents.entries.get(ix) else {
+            return;
+        };
+        if thread.metadata.session_id.is_none() {
+            return;
+        }
+        let thread_id = thread.metadata.thread_id;
+        let unread = !self.contents.is_thread_notified(&thread_id);
+        self.set_thread_unread(thread_id, unread, cx);
+    }
+
     fn rename_selected_thread(
         &mut self,
         _: &RenameSelectedThread,
@@ -7250,6 +7339,9 @@ impl Sidebar {
         let is_zed_thread = thread.metadata.agent_id.as_ref() == ZED_AGENT_ID.as_ref();
         let can_open_as_markdown = thread.is_live || is_zed_thread;
         let folder_paths = thread.metadata.folder_paths().clone();
+        let is_unread = self
+            .contents
+            .is_thread_notified(&thread.metadata.thread_id);
 
         right_click_menu(context_menu_id)
             .trigger(move |_, _, _| thread_item)
@@ -7343,6 +7435,25 @@ impl Sidebar {
                                 }
                             });
                         }
+
+                        menu = menu.entry(
+                            if is_unread {
+                                "Mark as Read"
+                            } else {
+                                "Mark as Unread"
+                            },
+                            None,
+                            {
+                                let sidebar = sidebar.clone();
+                                move |_window, cx| {
+                                    sidebar
+                                        .update(cx, |sidebar, cx| {
+                                            sidebar.set_thread_unread(thread_id, !is_unread, cx);
+                                        })
+                                        .ok();
+                                }
+                            },
+                        );
 
                         menu.separator().entry("Archive Thread", None, {
                             let session_id = session_id.clone();
@@ -9070,6 +9181,7 @@ impl Render for Sidebar {
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::archive_selected_thread))
             .on_action(cx.listener(Self::rename_selected_thread))
+            .on_action(cx.listener(Self::toggle_selected_thread_unread))
             .on_action(cx.listener(Self::new_thread_in_group))
             .on_action(cx.listener(Self::new_terminal_thread))
             .on_action(cx.listener(Self::toggle_archive))
