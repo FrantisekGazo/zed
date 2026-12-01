@@ -59,6 +59,7 @@ use std::{rc::Rc, time::Duration};
 use terminal_view::terminal_panel::TerminalPanel;
 use text::Anchor;
 use theme_settings::{AgentBufferFontSize, AgentUiFontSize};
+use ui::AgentThreadStatus;
 use ui::{
     Callout, CircularProgress, CommonAnimationExt, ContextMenu, ContextMenuEntry, CopyButton,
     DecoratedIcon, DiffStat, Disclosure, Divider, DividerColor, IconDecoration, IconDecorationKind,
@@ -112,6 +113,7 @@ pub(crate) const DRAFT_PROMPT_PERSIST_DEBOUNCE: Duration = Duration::from_millis
 pub(crate) mod elicitation;
 mod message_queue;
 mod subagent_card;
+use subagent_card::{SubagentCardState, SubagentStatus};
 mod thread_search_bar;
 mod thread_view;
 pub use message_queue::*;
@@ -899,6 +901,66 @@ impl ConversationView {
             .map(|view| view.read(cx).thread.clone())
     }
 
+    /// The root thread's direct subagents, with the status their card in the
+    /// thread shows.
+    pub fn subagent_summaries(&self, cx: &App) -> Vec<SubagentSummary> {
+        let (Some(connected), Some(root_thread)) = (self.as_connected(), self.root_thread(cx))
+        else {
+            return Vec::new();
+        };
+        let conversation = connected.conversation.read(cx);
+        let root_thread = root_thread.read(cx);
+        root_thread
+            .subagents()
+            .map(|subagent| {
+                let subagent = subagent.read(cx);
+                let session_id = subagent.session_id().clone();
+                // Mirrors `ThreadView::is_subagent_canceled_or_failed`: a subagent that
+                // reports its own state shows that, otherwise its parent's tool call
+                // says how it went.
+                let card = if subagent.subagent_association().is_some()
+                    && subagent.has_received_session_state()
+                {
+                    Some(SubagentCardState::from_acp_subagent(subagent, None))
+                } else {
+                    root_thread
+                        .tool_call_for_subagent(&session_id)
+                        .map(|tool_call| {
+                            SubagentCardState::for_subagent_tool_call(tool_call, Some(subagent), cx)
+                        })
+                };
+                let is_generating = matches!(subagent.status(), ThreadStatus::Generating);
+                let status =
+                    if conversation.pending_tool_call_count_for_session(&session_id, cx) > 0 {
+                        AgentThreadStatus::WaitingForConfirmation
+                    } else {
+                        match card.as_ref().map(|card| card.status) {
+                            Some(SubagentStatus::Running) => AgentThreadStatus::Running,
+                            Some(SubagentStatus::Failed) => AgentThreadStatus::Error,
+                            Some(SubagentStatus::Completed | SubagentStatus::Canceled) => {
+                                AgentThreadStatus::Completed
+                            }
+                            Some(SubagentStatus::Unknown) | None if is_generating => {
+                                AgentThreadStatus::Running
+                            }
+                            Some(SubagentStatus::Unknown) | None => AgentThreadStatus::Completed,
+                        }
+                    };
+                let title = match &card {
+                    Some(card) => card.title(subagent.title()),
+                    None => subagent
+                        .title()
+                        .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into()),
+                };
+                SubagentSummary {
+                    session_id,
+                    title,
+                    status,
+                }
+            })
+            .collect()
+    }
+
     pub fn root_thread_view(&self) -> Option<Entity<ThreadView>> {
         self.root_session_id
             .as_ref()
@@ -954,6 +1016,14 @@ impl ConversationView {
             });
         }
     }
+}
+
+/// A subagent of a conversation's root thread, see [`ConversationView::subagent_summaries`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubagentSummary {
+    pub session_id: acp_v2::SessionId,
+    pub title: SharedString,
+    pub status: AgentThreadStatus,
 }
 
 enum ServerState {
