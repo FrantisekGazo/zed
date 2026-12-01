@@ -1207,6 +1207,9 @@
       "group_by": "project",
       // How many hours back the Threads Sidebar's "Recent" filter reaches.
       "recent_hours": 24,
+      // Whether the Threads Sidebar's "Current Project" filter keeps listing threads
+      // from other projects and worktrees that are running, waiting for you, or unread.
+      "current_project_keeps_active_threads": false,
     },
     // Default fixed width when the agent panel is docked to the left or right and
     // `flexible` is false.

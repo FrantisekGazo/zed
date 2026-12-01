@@ -258,6 +258,24 @@ Open the Settings Editor and search for “Threads Sidebar Recent Hours”. Or a
 }
 ```
 
+### Threads Sidebar Current Project Keeps Active Threads {#agent-threads-sidebar-current-project-keeps-active-threads}
+
+- Description: Whether the [Threads Sidebar](../ai/parallel-agents.md#threads-sidebar)'s "Current Project" filter keeps listing threads from other projects and worktrees that are running, waiting for you, or unread. Toggle the filter with the folder button next to the sidebar's search field.
+- Setting: `agent.threads_sidebar.current_project_keeps_active_threads`
+- Default: `false`
+
+Open the Settings Editor and search for “Threads Sidebar Current Project Keeps Active Threads”. Or add this to your `settings.json`:
+
+```json [settings]
+{
+  "agent": {
+    "threads_sidebar": {
+      "current_project_keeps_active_threads": true
+    }
+  }
+}
+```
+
 ## Agent UI Font Family {#agent-ui-font-family}
 
 - Description: Font family for agent responses in the Agent Panel.

@@ -636,6 +636,7 @@ mod tests {
                 position: settings::SidebarDockPosition::Left,
                 group_by: Default::default(),
                 recent_hours: 24,
+                current_project_keeps_active_threads: false,
             },
             thinking_display: Default::default(),
         }

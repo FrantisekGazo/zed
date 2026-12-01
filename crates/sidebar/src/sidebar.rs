@@ -137,6 +137,9 @@ struct SerializedSidebar {
     show_recent_only: bool,
     #[serde(default)]
     show_current_project_only: bool,
+    /// Threads that finished while unread, so they stay unread across restarts.
+    #[serde(default)]
+    unread_threads: Vec<agent_ui::ThreadId>,
 }
 
 #[derive(Debug, Default)]
@@ -910,6 +913,9 @@ pub struct Sidebar {
     show_recent_only: bool,
     /// Whether to list only the threads of the active workspace's project group.
     show_current_project_only: bool,
+    /// Unread threads restored from the serialized state whose rows haven't
+    /// been listed yet, typically because their project hasn't been restored.
+    restored_unread_threads: HashSet<agent_ui::ThreadId>,
     hovered_thread_index: Option<usize>,
     rename_target: Option<RenameTarget>,
     /// Threads in the database-backed regeneration path need their own loading
@@ -971,6 +977,9 @@ impl Sidebar {
             AgentSettings::get_global(cx).threads_sidebar.default_width;
         let mut previous_group_by = AgentSettings::get_global(cx).threads_sidebar.group_by;
         let mut previous_recent_hours = AgentSettings::get_global(cx).threads_sidebar.recent_hours;
+        let mut previous_keeps_active_threads = AgentSettings::get_global(cx)
+            .threads_sidebar
+            .current_project_keeps_active_threads;
         cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
             let width = AgentSettings::get_global(cx).threads_sidebar.default_width;
             if previous_default_width != width {
@@ -987,6 +996,13 @@ impl Sidebar {
             if previous_recent_hours != recent_hours {
                 previous_recent_hours = recent_hours;
                 this.update_filter_placeholder(window, cx);
+                this.update_entries(cx);
+            }
+            let keeps_active_threads = AgentSettings::get_global(cx)
+                .threads_sidebar
+                .current_project_keeps_active_threads;
+            if previous_keeps_active_threads != keeps_active_threads {
+                previous_keeps_active_threads = keeps_active_threads;
                 this.update_entries(cx);
             }
         })
@@ -1088,6 +1104,7 @@ impl Sidebar {
             active_entry: None,
             show_recent_only: false,
             show_current_project_only: false,
+            restored_unread_threads: HashSet::new(),
             hovered_thread_index: None,
             rename_target: None,
             regenerating_titles: HashSet::new(),
@@ -1112,6 +1129,14 @@ impl Sidebar {
             import_banners_use_verbose_labels: None,
             cross_channel_import_channels: Vec::new(),
         }
+    }
+
+    fn unread_thread_ids(&self) -> HashSet<agent_ui::ThreadId> {
+        self.contents
+            .notified_threads
+            .union(&self.restored_unread_threads)
+            .copied()
+            .collect()
     }
 
     fn serialize(&mut self, cx: &mut Context<Self>) {
@@ -1597,6 +1622,8 @@ impl Sidebar {
         let mut entries = Vec::new();
         let mut entries_hidden_by_filters = Vec::new();
         let mut notified_threads = previous.notified_threads;
+        let mut restored_unread_threads = mem::take(&mut self.restored_unread_threads);
+        notified_threads.extend(restored_unread_threads.iter().copied());
         let mut notified_terminals: HashSet<TerminalId> = HashSet::new();
         let mut new_live_statuses: HashMap<acp::SessionId, (AgentThreadStatus, ThreadId)> =
             HashMap::new();
@@ -1639,6 +1666,8 @@ impl Sidebar {
         // A project group spans all linked git worktrees of a repository, so
         // the filter also narrows the active group down to the rows of the
         // worktree that the active workspace has open.
+        let keeps_active_threads =
+            current_project_only && threads_sidebar_settings.current_project_keeps_active_threads;
         let current_worktree_paths = active_workspace
             .as_ref()
             .filter(|_| current_project_only)
@@ -2214,19 +2243,52 @@ impl Sidebar {
                     };
 
                 if current_project_only && !is_active {
-                    hide_rows(terminals, threads);
-                    project_cycle_keys.push(group_key.clone());
-                    continue;
+                    let (active_threads, other_threads): (Vec<_>, Vec<_>) =
+                        threads.into_iter().partition(|thread| {
+                            keeps_active_threads
+                                && Self::is_thread_active_or_unread(thread, &notified_threads)
+                        });
+                    let (active_terminals, other_terminals): (Vec<_>, Vec<_>) = terminals
+                        .into_iter()
+                        .partition(|terminal| keeps_active_threads && terminal.has_notification);
+                    threads = active_threads;
+                    terminals = active_terminals;
+                    hide_rows(other_terminals, other_threads);
+
+                    // A collapsed group's rows aren't loaded, so its header
+                    // stands in for them.
+                    let has_activity = if is_collapsed {
+                        keeps_active_threads
+                            && (has_running_threads
+                                || waiting_thread_count > 0
+                                || has_thread_notifications
+                                || has_terminal_notifications)
+                    } else {
+                        !threads.is_empty() || !terminals.is_empty()
+                    };
+                    if !has_activity {
+                        project_cycle_keys.push(group_key.clone());
+                        continue;
+                    }
+                    if !is_collapsed {
+                        has_thread_notifications = threads
+                            .iter()
+                            .any(|thread| notified_threads.contains(&thread.metadata.thread_id));
+                        has_terminal_notifications = !terminals.is_empty();
+                    }
                 }
 
                 if let Some(current_worktree_paths) = &current_worktree_paths {
                     let (current_threads, other_threads): (Vec<_>, Vec<_>) =
                         threads.into_iter().partition(|thread| {
                             thread.metadata.folder_paths() == current_worktree_paths
+                                || (keeps_active_threads
+                                    && Self::is_thread_active_or_unread(thread, &notified_threads))
                         });
                     let (current_terminals, other_terminals): (Vec<_>, Vec<_>) =
                         terminals.into_iter().partition(|terminal| {
                             terminal.metadata.folder_paths() == current_worktree_paths
+                                || (keeps_active_threads && terminal.has_notification)
                         });
                     threads = current_threads;
                     terminals = current_terminals;
@@ -2297,6 +2359,15 @@ impl Sidebar {
             }
         }
 
+        let thread_store = ThreadMetadataStore::global(cx).read(cx);
+        restored_unread_threads.retain(|id| {
+            !current_thread_ids.contains(id)
+                && (!thread_store.is_loaded()
+                    || thread_store
+                        .entry(*id)
+                        .is_some_and(|metadata| !metadata.archived))
+        });
+        self.restored_unread_threads = restored_unread_threads;
         notified_threads.retain(|id| current_thread_ids.contains(id));
 
         self.thread_last_accessed
@@ -2348,6 +2419,7 @@ impl Sidebar {
         regroup_unused_legacy_delta_project_groups(&multi_workspace, cx);
 
         let had_notifications = self.has_notifications(cx);
+        let previous_unread_threads = self.unread_thread_ids();
         let previous_shapes: Vec<EntryShape> =
             self.entry_shapes(multi_workspace.read(cx)).collect();
 
@@ -2359,6 +2431,10 @@ impl Sidebar {
         self.apply_list_state_diff(&previous_shapes, multi_workspace.read(cx));
 
         self.prefetch_worktree_default_branches(cx);
+
+        if previous_unread_threads != self.unread_thread_ids() {
+            self.serialize(cx);
+        }
 
         if had_notifications != self.has_notifications(cx) {
             multi_workspace.update(cx, |_, cx| {
@@ -6424,15 +6500,22 @@ impl Sidebar {
         thread: &ThreadEntry,
         notified_threads: &HashSet<agent_ui::ThreadId>,
     ) -> bool {
-        matches!(
-            thread.status,
-            AgentThreadStatus::Running | AgentThreadStatus::WaitingForConfirmation
-        ) || thread.draft.is_some()
-            || notified_threads.contains(&thread.metadata.thread_id)
+        Self::is_thread_active_or_unread(thread, notified_threads)
+            || thread.draft.is_some()
             || self
                 .active_entry
                 .as_ref()
                 .is_some_and(|entry| entry.is_active_thread(&thread.metadata.thread_id))
+    }
+
+    fn is_thread_active_or_unread(
+        thread: &ThreadEntry,
+        notified_threads: &HashSet<agent_ui::ThreadId>,
+    ) -> bool {
+        matches!(
+            thread.status,
+            AgentThreadStatus::Running | AgentThreadStatus::WaitingForConfirmation
+        ) || notified_threads.contains(&thread.metadata.thread_id)
     }
 
     /// Whether a terminal stays visible in "Recent" mode no matter how old it is.
@@ -8659,6 +8742,7 @@ impl WorkspaceSidebar for Sidebar {
             },
             show_recent_only: self.show_recent_only,
             show_current_project_only: self.show_current_project_only,
+            unread_threads: self.unread_thread_ids().into_iter().collect(),
         };
         serde_json::to_string(&serialized).ok()
     }
@@ -8686,6 +8770,15 @@ impl WorkspaceSidebar for Sidebar {
                 self.update_filter_placeholder(window, cx);
                 // Restoring runs inside a `MultiWorkspace` update, which
                 // rebuilding reads, so the rebuild has to wait.
+                self.schedule_update_entries(false, cx);
+            }
+            if !serialized.unread_threads.is_empty() {
+                self.restored_unread_threads.extend(
+                    serialized
+                        .unread_threads
+                        .into_iter()
+                        .filter(|thread_id| !self.contents.notified_threads.contains(thread_id)),
+                );
                 self.schedule_update_entries(false, cx);
             }
             if serialized.active_view == SerializedSidebarView::History {
