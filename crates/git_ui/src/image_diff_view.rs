@@ -635,7 +635,7 @@ impl ImageDiff {
                         })
                     })
                     // Plain scrolling is left to the editor so the diff keeps scrolling past images.
-                    .on_scroll_wheel({
+                    .on_scroll({
                         let this = this.clone();
                         let frame_bounds = frame_bounds.clone();
                         move |event, _, cx| {
