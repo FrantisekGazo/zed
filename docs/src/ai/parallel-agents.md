@@ -37,7 +37,7 @@ Click any thread in the sidebar to switch to it. The Agent Panel updates to show
 
 A thread that finishes while you're looking elsewhere is marked unread until you open it. To come back to a thread later, right-click it and choose **Mark as Unread** (or select it and run {#action agents_sidebar::ToggleSelectedThreadUnread}). If you mark the thread you have open, it stays unread until you switch away and open it again.
 
-When an open thread has started subagents, a summary row under it counts them and how many are running, waiting for you, or failed. Click the summary to list each subagent with its status, and click a subagent to open its conversation.
+When an open thread has started subagents, a summary row under it counts them and how many are running, waiting for you, or failed. Click the summary to list each subagent with its status, and click a subagent to open its conversation. Click the parent thread to return to its own conversation.
 
 For quick switching without opening the sidebar, use the thread switcher: press {#kb agents_sidebar::ToggleThreadSwitcher} to cycle forward through recent threads, or hold `Shift` while pressing that binding to go backward. While the switcher is open, `Ctrl+Down` and `Ctrl+Up` also move the selection one thread at a time, as do the arrow keys when no modifier is held. This works from both the Agent Panel and the Threads Sidebar.
 

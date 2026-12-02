@@ -20327,12 +20327,115 @@ async fn test_thread_lists_its_subagents(cx: &mut TestAppContext) {
     });
     sidebar.update_in(cx, |sidebar, window, cx| {
         sidebar.activate_subagent(
-            metadata,
+            metadata.clone(),
             &workspace,
             subagent_session_id.clone(),
             window,
             cx,
         );
+    });
+    cx.run_until_parked();
+    let shown_session_id = |cx: &mut VisualTestContext| {
+        panel.read_with(cx, |panel, cx| {
+            panel
+                .active_conversation_view()
+                .and_then(|conversation| conversation.read(cx).active_thread())
+                .map(|thread_view| thread_view.read(cx).thread.read(cx).session_id().clone())
+        })
+    };
+    assert_eq!(shown_session_id(cx), Some(subagent_session_id));
+
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.activate_thread(metadata, &workspace, false, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        shown_session_id(cx),
+        Some(parent_session_id),
+        "activating the parent thread leaves the subagent"
+    );
+}
+
+#[gpui::test]
+async fn test_activating_parent_after_switching_away_leaves_subagent(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let connection = StubAgentConnection::new().with_supports_load_session(true);
+    connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+        acp_v1::ContentChunk::new("Done".into()),
+    )]);
+    open_thread_with_connection(&panel, connection, cx);
+    send_message(&panel, cx);
+    let parent_session_id = active_session_id(&panel, cx);
+    save_test_thread_metadata(&parent_session_id, &project, cx).await;
+
+    let subagent_session_id = acp::SessionId::new("subagent-session");
+    let parent_thread = cx.update(|_, cx| panel.read(cx).active_agent_thread(cx).unwrap());
+    let subagent = cx
+        .update(|_, cx| {
+            let parent = parent_thread.read(cx);
+            parent.connection().clone().load_session(
+                subagent_session_id.clone(),
+                parent.project().clone(),
+                PathList::default(),
+                None,
+                cx,
+            )
+        })
+        .await
+        .expect("subagent session");
+    parent_thread.update(cx, |thread: &mut AcpThread, cx| {
+        thread.register_subagent(subagent, cx);
+    });
+    cx.run_until_parked();
+
+    let parent_metadata = cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&parent_session_id)
+            .cloned()
+            .expect("parent thread metadata should be saved")
+    });
+    let parent_thread_id = parent_metadata.thread_id;
+    let workspace = multi_workspace.read_with(cx, |multi_workspace, _cx| {
+        multi_workspace.workspace().clone()
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.activate_subagent(
+            parent_metadata.clone(),
+            &workspace,
+            subagent_session_id.clone(),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    let other_connection = StubAgentConnection::new();
+    other_connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+        acp_v1::ContentChunk::new("Other".into()),
+    )]);
+    open_thread_with_connection(&panel, other_connection, cx);
+    send_message(&panel, cx);
+    let other_session_id = active_session_id(&panel, cx);
+    assert_ne!(other_session_id, parent_session_id);
+    let retained_parent_shows = panel.read_with(cx, |panel, cx| {
+        panel
+            .conversation_view_for_id(&parent_thread_id, cx)
+            .and_then(|conversation| conversation.read(cx).active_thread())
+            .map(|thread_view| thread_view.read(cx).thread.read(cx).session_id().clone())
+    });
+    assert_eq!(
+        retained_parent_shows,
+        Some(subagent_session_id),
+        "the parent's conversation is retained with its subagent shown"
+    );
+
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.activate_thread(parent_metadata, &workspace, false, window, cx);
     });
     cx.run_until_parked();
     let shown_session_id = panel.read_with(cx, |panel, cx| {
@@ -20341,7 +20444,15 @@ async fn test_thread_lists_its_subagents(cx: &mut TestAppContext) {
             .and_then(|conversation| conversation.read(cx).active_thread())
             .map(|thread_view| thread_view.read(cx).thread.read(cx).session_id().clone())
     });
-    assert_eq!(shown_session_id, Some(subagent_session_id));
+    assert_eq!(shown_session_id, Some(parent_session_id));
+    sidebar.read_with(cx, |sidebar, _cx| {
+        assert!(
+            sidebar
+                .active_entry
+                .as_ref()
+                .is_some_and(|entry| entry.is_active_thread(&parent_thread_id))
+        );
+    });
 }
 
 #[gpui::test]

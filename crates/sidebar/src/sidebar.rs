@@ -4668,6 +4668,8 @@ impl Sidebar {
             return;
         };
 
+        Self::show_root_thread(workspace, metadata.thread_id, window, cx);
+
         if self.is_thread_active_in_workspace(&metadata.thread_id, workspace, cx) {
             workspace.update(cx, |workspace, cx| {
                 workspace.focus_panel::<AgentPanel>(window, cx);
@@ -4711,6 +4713,7 @@ impl Sidebar {
         let activated = target_window
             .update(cx, |multi_workspace, window, cx| {
                 window.activate_window();
+                Self::show_root_thread(&workspace, metadata.thread_id, window, cx);
                 multi_workspace.activate(workspace.clone(), None, window, cx);
                 Self::load_agent_thread_in_workspace(&workspace, &metadata, true, window, cx);
             })
@@ -6982,6 +6985,7 @@ impl Sidebar {
                 });
                 self.update_entries(cx);
                 self.dismiss_thread_switcher(cx);
+                Self::show_root_thread(workspace, metadata.thread_id, window, cx);
                 Self::load_agent_thread_in_workspace(workspace, metadata, true, window, cx);
             }
             ThreadSwitcherSelection::Thread {
@@ -7685,6 +7689,48 @@ impl Sidebar {
         )
     }
 
+    /// A conversation keeps showing the subagent last opened in it, so
+    /// activating the thread itself has to navigate back to its root thread.
+    fn show_root_thread(
+        workspace: &Entity<Workspace>,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(conversation_view) = Self::conversation_view_for_thread(workspace, thread_id, cx)
+        else {
+            return;
+        };
+        let conversation = conversation_view.read(cx);
+        let Some(root_thread_view) = conversation.root_thread_view() else {
+            return;
+        };
+        if conversation.active_thread() != Some(&root_thread_view) {
+            let root_session_id = root_thread_view
+                .read(cx)
+                .thread
+                .read(cx)
+                .session_id()
+                .clone();
+            conversation_view.update(cx, |conversation_view, cx| {
+                conversation_view.navigate_to_thread(root_session_id, window, cx);
+            });
+        }
+    }
+
+    fn conversation_view_for_thread(
+        workspace: &Entity<Workspace>,
+        thread_id: ThreadId,
+        cx: &App,
+    ) -> Option<Entity<agent_ui::ConversationView>> {
+        workspace
+            .read(cx)
+            .panel::<AgentPanel>(cx)?
+            .read(cx)
+            .conversation_view_for_id(&thread_id, cx)
+            .cloned()
+    }
+
     fn activate_subagent(
         &mut self,
         metadata: ThreadMetadata,
@@ -7696,15 +7742,9 @@ impl Sidebar {
         self.selection = None;
         let thread_id = metadata.thread_id;
         self.activate_thread(metadata, workspace, false, window, cx);
-        let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) else {
-            return;
-        };
-        let conversation_view = panel
-            .read(cx)
-            .conversation_views()
-            .into_iter()
-            .find(|conversation_view| conversation_view.read(cx).parent_id() == thread_id);
-        if let Some(conversation_view) = conversation_view {
+        if let Some(conversation_view) =
+            Self::conversation_view_for_thread(workspace, thread_id, cx)
+        {
             conversation_view.update(cx, |conversation_view, cx| {
                 conversation_view.navigate_to_thread(session_id, window, cx);
             });
