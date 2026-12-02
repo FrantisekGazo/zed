@@ -946,9 +946,11 @@ impl ConversationView {
                         match card.as_ref().map(|card| card.status) {
                             Some(SubagentStatus::Running) => AgentThreadStatus::Running,
                             Some(SubagentStatus::Failed) => AgentThreadStatus::Error,
-                            Some(SubagentStatus::Completed | SubagentStatus::Canceled) => {
-                                AgentThreadStatus::Completed
-                            }
+                            Some(
+                                SubagentStatus::Completed
+                                | SubagentStatus::Canceled
+                                | SubagentStatus::Idle,
+                            ) => AgentThreadStatus::Completed,
                             Some(SubagentStatus::Unknown) | None if is_generating => {
                                 AgentThreadStatus::Running
                             }
