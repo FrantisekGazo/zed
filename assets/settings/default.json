@@ -1396,6 +1396,13 @@
     //
     // Default: true
     "expand_terminal_card": true,
+    // What to show at the top of terminal cards in the agent panel:
+    // "command" shows the full command, "description" shows the agent's short
+    // description of the command (when the agent provides one, e.g. Claude Code)
+    // and also shows the command when the card is expanded or awaiting permission.
+    //
+    // Default: command
+    "terminal_card_title": "command",
     // Command to automatically run when Zed creates a Terminal Thread shell in the agent panel.
     // The command is sent to the shell as if typed, so it is interpreted by your
     // configured shell (including on Windows and remote/WSL projects).

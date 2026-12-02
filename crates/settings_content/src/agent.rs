@@ -66,6 +66,32 @@ pub enum SidebarSide {
     Right,
 }
 
+/// What the agent panel shows at the top of a terminal tool call card.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalCardTitle {
+    /// Show the full command the agent runs.
+    #[default]
+    Command,
+    /// Show the agent's short description of the command, when it provides one
+    /// (e.g. Claude Code). The command is also shown when the card is expanded
+    /// or awaiting permission.
+    Description,
+}
+
 /// How thinking blocks should be displayed by default in the agent panel.
 #[derive(
     Clone,
@@ -361,6 +387,12 @@ pub struct AgentSettingsContent {
     ///
     /// Default: true
     pub expand_terminal_card: Option<bool>,
+    /// What to show at the top of terminal cards in the agent panel: the full
+    /// command, or the agent's description of it (falling back to the command
+    /// when the agent doesn't provide one).
+    ///
+    /// Default: command
+    pub terminal_card_title: Option<TerminalCardTitle>,
     /// Command to automatically run when Zed creates a Terminal Thread shell in the agent panel.
     /// The command is sent to the shell as if typed, so it is interpreted by your
     /// configured shell (including on Windows and remote/WSL projects).
