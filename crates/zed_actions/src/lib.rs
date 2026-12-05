@@ -949,6 +949,8 @@ pub mod agents_sidebar {
             ToggleRecentThreads,
             /// Toggles between showing the threads of all projects and only those of the current project.
             ToggleCurrentProjectThreads,
+            /// Opens the modal that imports threads from external agents.
+            ImportThreads,
         ]
     );
 }
