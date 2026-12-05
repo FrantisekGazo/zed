@@ -638,6 +638,7 @@ mod tests {
                 recent_hours: 24,
             },
             thinking_display: Default::default(),
+            terminal_output_limit_bytes: agent_settings::DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES,
         }
     }
 
