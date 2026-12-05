@@ -637,6 +637,7 @@ mod tests {
             },
             thinking_display: Default::default(),
             speech_to_text: Default::default(),
+            terminal_output_limit_bytes: agent_settings::DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES,
         }
     }
 
