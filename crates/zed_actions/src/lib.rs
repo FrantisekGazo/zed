@@ -945,6 +945,8 @@ pub mod agents_sidebar {
         [
             /// Moves focus to the sidebar's search/filter editor.
             FocusSidebarFilter,
+            /// Toggles between showing all threads and only recently active threads.
+            ToggleRecentThreads,
             /// Opens the modal that imports threads from external agents.
             ImportThreads,
         ]
