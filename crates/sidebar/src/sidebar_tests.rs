@@ -20931,3 +20931,158 @@ async fn test_activating_parent_after_switching_away_leaves_subagent(cx: &mut Te
         );
     });
 }
+
+#[gpui::test]
+async fn test_mark_thread_unread_and_read(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    save_my_and_other_project_threads(&multi_workspace, cx);
+    let my_thread_id = thread_id_for(&acp::SessionId::new(Arc::from("my-thread")), cx);
+
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.set_thread_unread(my_thread_id, true, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            //
+            "v [my-project]",
+            "  My Thread (!)",
+            "v [other-project]",
+            "  Other Thread",
+        ]
+    );
+    let serialized = sidebar
+        .read_with(cx, |sidebar, cx| sidebar.serialized_state(cx))
+        .expect("serialized_state should return Some");
+    let serialized: serde_json::Value =
+        serde_json::from_str(&serialized).expect("serialized state should be JSON");
+    assert_eq!(
+        serialized["unread_threads"],
+        serde_json::json!([my_thread_id]),
+        "a thread marked unread is persisted"
+    );
+
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.set_thread_unread(my_thread_id, false, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            //
+            "v [my-project]",
+            "  My Thread",
+            "v [other-project]",
+            "  Other Thread",
+        ]
+    );
+}
+
+#[gpui::test]
+async fn test_toggle_selected_thread_unread_action(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    save_my_and_other_project_threads(&multi_workspace, cx);
+    focus_sidebar(&sidebar, cx);
+
+    // A project header is selected: nothing to toggle.
+    cx.dispatch_action(SelectFirst);
+    cx.dispatch_action(ToggleSelectedThreadUnread);
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            //
+            "v [my-project]  <== selected",
+            "  My Thread",
+            "v [other-project]",
+            "  Other Thread",
+        ]
+    );
+
+    cx.dispatch_action(SelectNext);
+    cx.dispatch_action(ToggleSelectedThreadUnread);
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            //
+            "v [my-project]",
+            "  My Thread (!)  <== selected",
+            "v [other-project]",
+            "  Other Thread",
+        ]
+    );
+
+    cx.dispatch_action(ToggleSelectedThreadUnread);
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            //
+            "v [my-project]",
+            "  My Thread  <== selected",
+            "v [other-project]",
+            "  Other Thread",
+        ]
+    );
+}
+
+#[gpui::test]
+async fn test_active_thread_marked_unread_stays_unread_until_activated_again(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    save_my_and_other_project_threads(&multi_workspace, cx);
+    let my_session_id = acp::SessionId::new(Arc::from("my-thread"));
+    let my_thread_id = thread_id_for(&my_session_id, cx);
+    let other_thread_id = thread_id_for(&acp::SessionId::new(Arc::from("other-thread")), cx);
+    let workspace = multi_workspace.read_with(cx, |multi_workspace, _cx| {
+        multi_workspace.workspace().clone()
+    });
+    let set_active_thread = |thread_id: ThreadId, cx: &mut gpui::VisualTestContext| {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.active_entry = Some(ActiveEntry::Thread {
+                thread_id,
+                session_id: None,
+                workspace: workspace.clone(),
+            });
+            sidebar.update_entries(cx);
+        });
+        cx.run_until_parked();
+    };
+    let is_my_thread_unread = |cx: &mut gpui::VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, _cx| {
+            sidebar.contents.is_thread_notified(&my_thread_id)
+        })
+    };
+
+    set_active_thread(my_thread_id, cx);
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.set_thread_unread(my_thread_id, true, cx);
+    });
+    cx.run_until_parked();
+    assert!(is_my_thread_unread(cx));
+
+    // Rebuilding while it's still the active thread keeps it unread.
+    set_active_thread(my_thread_id, cx);
+    assert!(is_my_thread_unread(cx));
+
+    set_active_thread(other_thread_id, cx);
+    assert!(is_my_thread_unread(cx));
+
+    set_active_thread(my_thread_id, cx);
+    assert!(
+        !is_my_thread_unread(cx),
+        "activating the thread again marks it read"
+    );
+}
