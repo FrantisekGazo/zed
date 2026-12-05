@@ -232,7 +232,7 @@ pub fn init(cx: &mut App) {
             );
 
             let app_state = workspace.app_state().clone();
-            let window_handle = window.window_handle().downcast::<MultiWorkspace>();
+            let window_handle = workspace::multi_workspace_window(window, cx);
 
             cx.spawn_in(window, async move |workspace, cx| {
                 use util::paths::SanitizedPath;
@@ -317,7 +317,7 @@ pub fn init(cx: &mut App) {
             let requesting_window =
                 match workspace::WorkspaceSettings::get_global(cx).default_open_behavior {
                     DefaultOpenBehavior::ExistingWindow => {
-                        window.window_handle().downcast::<MultiWorkspace>()
+                        workspace::multi_workspace_window(window, cx)
                     }
                     DefaultOpenBehavior::NewWindow => None,
                 };
@@ -1063,7 +1063,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                 }
 
                 let key = key.clone();
-                if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
+                if let Some(handle) = workspace::multi_workspace_window(window, cx) {
                     cx.defer(move |cx| {
                         // Try to activate an existing workspace for this project group
                         // first, so we preserve the actual worktree paths (which may
@@ -1982,7 +1982,7 @@ pub(crate) fn highlights_for_path(
 }
 
 fn move_project_group_to_new_window(key: &ProjectGroupKey, window: &mut Window, cx: &mut App) {
-    if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
+    if let Some(handle) = workspace::multi_workspace_window(window, cx) {
         let key = key.clone();
         cx.defer(move |cx| {
             handle
@@ -2057,7 +2057,7 @@ impl RecentProjectsDelegate {
                 SerializedWorkspaceLocation::Local => {
                     let paths = candidate_workspace_paths.paths().to_vec();
                     if replace_current_window {
-                        if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
+                        if let Some(handle) = workspace::multi_workspace_window(window, cx) {
                             cx.defer(move |cx| {
                                 if let Some(task) = handle
                                     .update(cx, |multi_workspace, window, cx| {
@@ -2089,7 +2089,7 @@ impl RecentProjectsDelegate {
                 SerializedWorkspaceLocation::Remote(mut connection) => {
                     let app_state = workspace.app_state().clone();
                     let replace_window = if replace_current_window {
-                        window.window_handle().downcast::<MultiWorkspace>()
+                        workspace::multi_workspace_window(window, cx)
                     } else {
                         None
                     };
@@ -2306,7 +2306,7 @@ impl RecentProjectsDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) {
-        if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
+        if let Some(handle) = workspace::multi_workspace_window(window, cx) {
             let key_for_remove = key.clone();
             cx.defer(move |cx| {
                 handle

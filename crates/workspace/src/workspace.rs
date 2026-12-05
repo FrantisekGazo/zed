@@ -35,7 +35,8 @@ pub use multi_workspace::{
     MoveProjectToNewWindow, MoveProjectUp, MultiWorkspace, MultiWorkspaceEvent, NewThread,
     NextProject, NextThread, PreviousProject, PreviousThread, ProjectGroup, ProjectGroupKey,
     RemovalIntent, SerializedProjectGroupState, Sidebar, SidebarEvent, SidebarHandle,
-    SidebarRenderState, SidebarSide, ToggleWorkspaceSidebar, sidebar_side_context_menu,
+    SidebarRenderState, SidebarSide, ToggleWorkspaceSidebar, multi_workspace_for_window,
+    multi_workspace_window, sidebar_side_context_menu,
 };
 pub use path_list::{PathList, SerializedPathList};
 pub use remote::RemoteConnectionIdentity;
@@ -59,13 +60,13 @@ use futures::{
     future::{Shared, try_join_all},
 };
 use gpui::{
-    Action, AnyEntity, AnyView, AnyWeakView, App, AppContext, AsyncApp, AsyncWindowContext, Axis,
-    Bounds, ClipboardItem, Context, Corners, CursorStyle, Decorations, DragMoveEvent, Entity,
-    EntityId, EventEmitter, FocusHandle, Focusable, Global, HitboxBehavior, Hsla, KeyContext,
-    Keystroke, ManagedView, MouseButton, PathPromptOptions, Point, PromptLevel, Render, ResizeEdge,
-    Size, Stateful, Subscription, SystemWindowTabController, Task, TaskExt, Tiling, WeakEntity,
-    WindowBounds, WindowHandle, WindowId, WindowOptions, actions, canvas, point, relative, size,
-    transparent_black,
+    Action, AnyEntity, AnyView, AnyWeakView, AnyWindowHandle, App, AppContext, AsyncApp,
+    AsyncWindowContext, Axis, Bounds, ClipboardItem, Context, Corners, CursorStyle, Decorations,
+    DragMoveEvent, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Global, HitboxBehavior,
+    Hsla, KeyContext, Keystroke, ManagedView, MouseButton, PathPromptOptions, Point, PromptLevel,
+    Render, ResizeEdge, Size, Stateful, Subscription, SystemWindowTabController, Task, TaskExt,
+    Tiling, WeakEntity, WindowBounds, WindowHandle, WindowId, WindowOptions, actions, canvas,
+    point, relative, size, transparent_black,
 };
 pub use history_manager::*;
 use invalid_item_view::InvalidItemView;
@@ -963,7 +964,7 @@ pub fn prompt_for_open_path_and_open(
         window,
         cx,
     );
-    let multi_workspace_handle = window.window_handle().downcast::<MultiWorkspace>();
+    let multi_workspace_handle = multi_workspace_window(window, cx);
     cx.spawn_in(window, async move |workspace, cx| {
         let Some(OpenPathPromptResult {
             paths,
@@ -2616,6 +2617,15 @@ impl Workspace {
         [&self.left_dock, &self.bottom_dock, &self.right_dock]
     }
 
+    /// Hides the panels that render in the agent companion window from their docks while that
+    /// window is open, and shows them again once it closes.
+    pub fn set_companion_window_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        for dock in self.all_docks() {
+            dock.update(cx, |dock, cx| dock.set_companion_window_open(open, cx));
+        }
+        cx.notify();
+    }
+
     pub fn capture_dock_state(&self, _window: &Window, cx: &App) -> DockStructure {
         let left_dock = self.left_dock.read(cx);
         let left_visible = left_dock.is_open();
@@ -4210,7 +4220,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Workspace>>> {
-        let requesting_window = window.window_handle().downcast::<MultiWorkspace>();
+        let requesting_window = multi_workspace_window(window, cx);
         let is_remote = self.project.read(cx).is_via_collab();
         let has_worktree = self.project.read(cx).worktrees(cx).next().is_some();
         let has_dirty_items = self.items(cx).any(|item| item.is_dirty(cx));
@@ -7239,7 +7249,7 @@ impl Workspace {
         }
 
         let workspace = self.weak_handle();
-        let Some(window_handle) = window.window_handle().downcast::<MultiWorkspace>() else {
+        let Some(window_handle) = multi_workspace_window(window, cx) else {
             return;
         };
         let on_release_callback = Box::new(move |cx: &mut App| {
@@ -8040,18 +8050,26 @@ impl Workspace {
 
     fn serialize_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self._schedule_serialize_workspace.is_none() {
-            self._schedule_serialize_workspace =
-                Some(cx.spawn_in(window, async move |this, cx| {
-                    cx.background_executor()
-                        .timer(SERIALIZATION_THROTTLE_TIME)
-                        .await;
-                    this.update_in(cx, |this, window, cx| {
-                        this._serialize_workspace_task =
-                            Some(this.serialize_workspace_internal(window, cx));
-                        this._schedule_serialize_workspace.take();
+            // The workspace is saved with its window's id and bounds, so a request from the
+            // agent companion window has to be serialized against the window it belongs to.
+            let window_handle = multi_workspace_window(window, cx)
+                .map(AnyWindowHandle::from)
+                .unwrap_or_else(|| window.window_handle());
+            self._schedule_serialize_workspace = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(SERIALIZATION_THROTTLE_TIME)
+                    .await;
+                window_handle
+                    .update(cx, |_, window, cx| {
+                        this.update(cx, |this, cx| {
+                            this._serialize_workspace_task =
+                                Some(this.serialize_workspace_internal(window, cx));
+                            this._schedule_serialize_workspace.take();
+                        })
                     })
+                    .and_then(|result| result)
                     .log_err();
-                }));
+            }));
         }
     }
 
@@ -9365,9 +9383,7 @@ impl Workspace {
     }
 
     pub fn for_window(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
-        window
-            .root::<MultiWorkspace>()
-            .flatten()
+        multi_workspace_for_window(window, cx)
             .map(|multi_workspace| multi_workspace.read(cx).workspace().clone())
     }
 
