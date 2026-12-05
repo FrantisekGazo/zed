@@ -1,6 +1,7 @@
 use crate::{
     git_panel::GitStatusEntry, git_panel_settings::GitPanelSettings, git_status_icon,
-    staged_diff::StagedDiffHunkRenderer, unstaged_diff::UnstagedDiffHunkRenderer,
+    image_diff_view::ImageDiffView, staged_diff::StagedDiffHunkRenderer,
+    unstaged_diff::UnstagedDiffHunkRenderer,
 };
 use anyhow::{Context as _, Result};
 use buffer_diff::DiffHunkSecondaryStatus;
@@ -26,6 +27,7 @@ use project::{
         Repository, RepositoryId,
         diff_buffer_list::{DiffBase, LoadedDiffBuffer},
     },
+    image_store::is_image_file,
 };
 use settings::{Settings, SettingsStore, StatusStyle};
 use std::{
@@ -67,6 +69,32 @@ pub struct SoloDiffView {
     showing_full_file: bool,
     load_diff_base_task: Option<LoadDiffTask>,
     _settings_subscription: Subscription,
+}
+
+pub fn open_file_diff_for_entry(
+    entry: GitStatusEntry,
+    repository: Entity<Repository>,
+    diff_base: DiffBase,
+    workspace: WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Task<Result<()>> {
+    let Some(workspace_entity) = workspace.upgrade() else {
+        return Task::ready(Err(anyhow::anyhow!("workspace was dropped")));
+    };
+    let project = workspace_entity.read(cx).project().clone();
+    let is_image = repository
+        .read(cx)
+        .repo_path_to_project_path(&entry.repo_path, cx)
+        .is_some_and(|project_path| is_image_file(&project, &project_path, cx));
+
+    if is_image {
+        let task = ImageDiffView::open_or_focus(entry.repo_path, repository, workspace, window, cx);
+        cx.spawn(async move |_| task.await.map(|_| ()))
+    } else {
+        let task = SoloDiffView::open_or_focus(entry, repository, diff_base, workspace, window, cx);
+        cx.spawn(async move |_| task.await.map(|_| ()))
+    }
 }
 
 impl SoloDiffView {
