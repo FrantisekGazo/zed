@@ -282,7 +282,7 @@ impl WorktreePicker {
             .detach_and_log_err(cx);
         }
 
-        if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
+        if let Some(multi_workspace) = workspace::multi_workspace_for_window(window, cx) {
             subscriptions.push(cx.subscribe_in(
                 &multi_workspace,
                 window,
@@ -1051,7 +1051,7 @@ impl WorktreePickerDelegate {
         if !self.worktrees_loaded {
             return Vec::new();
         }
-        let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() else {
+        let Some(multi_workspace) = workspace::multi_workspace_for_window(window, cx) else {
             return Vec::new();
         };
         let Some(workspace) = self.workspace.upgrade() else {
@@ -1133,7 +1133,7 @@ impl WorktreePickerDelegate {
         if !self.worktrees_loaded {
             return;
         }
-        let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() else {
+        let Some(multi_workspace) = workspace::multi_workspace_for_window(window, cx) else {
             return;
         };
         // A workspace joins or leaves the group through `WorktreePathsChanged`, for which `MultiWorkspace` emits no event.
@@ -1229,7 +1229,7 @@ impl WorktreePickerDelegate {
     fn refresh_project_worktree_paths(&mut self, window: &mut Window, cx: &mut App) {
         let mut paths = self.active_worktree_paths.clone();
 
-        if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten()
+        if let Some(multi_workspace) = workspace::multi_workspace_for_window(window, cx)
             && let Some(workspace) = self.workspace.upgrade()
         {
             let group_key = workspace.read(cx).project_group_key(cx);
@@ -1439,7 +1439,7 @@ impl WorktreePickerDelegate {
         if self.active_worktree_paths.contains(worktree_path) {
             return None;
         }
-        let multi_workspace = window.root::<MultiWorkspace>().flatten()?;
+        let multi_workspace = workspace::multi_workspace_for_window(window, cx)?;
         let workspace = self.workspace.upgrade()?;
         let group_key = workspace.read(cx).project_group_key(cx);
         multi_workspace
@@ -1470,7 +1470,7 @@ impl WorktreePickerDelegate {
         else {
             return;
         };
-        let Some(window_handle) = window.window_handle().downcast::<MultiWorkspace>() else {
+        let Some(window_handle) = workspace::multi_workspace_window(window, cx) else {
             return;
         };
 
@@ -1945,7 +1945,8 @@ impl PickerDelegate for WorktreePickerDelegate {
                                 open_worktree_paths_in_new_window(workspace, paths, window, cx);
                             });
                         }
-                    } else if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten()
+                    } else if let Some(multi_workspace) =
+                        workspace::multi_workspace_for_window(window, cx)
                     {
                         window.defer(cx, move |window, cx| {
                             multi_workspace.update(cx, |multi_workspace, cx| {
@@ -1986,7 +1987,8 @@ impl PickerDelegate for WorktreePickerDelegate {
                             }
                         })
                         .detach();
-                } else if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten()
+                } else if let Some(multi_workspace) =
+                    workspace::multi_workspace_for_window(window, cx)
                     && let Some(workspace) = self.workspace.upgrade()
                     && workspace
                         .read(cx)

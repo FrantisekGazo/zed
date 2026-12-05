@@ -1358,7 +1358,7 @@ fn register_actions(
         })
         .register_action({
             move |workspace, _: &CloseProject, window, cx| {
-                let Some(window_handle) = window.window_handle().downcast::<MultiWorkspace>() else {
+                let Some(window_handle) = workspace::multi_workspace_window(window, cx) else {
                     return;
                 };
                 let old_group_key = workspace.project_group_key(cx);
@@ -2476,7 +2476,7 @@ pub fn open_new_ssh_project_from_project(
     let requesting_window = if create_new_window {
         None
     } else {
-        window.window_handle().downcast::<MultiWorkspace>()
+        workspace::multi_workspace_window(window, cx)
     };
     cx.spawn_in(window, async move |_, cx| {
         open_remote_project(

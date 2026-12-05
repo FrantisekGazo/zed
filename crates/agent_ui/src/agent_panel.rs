@@ -98,7 +98,7 @@ use ui::{
 };
 use util::ResultExt as _;
 use workspace::{
-    CollaboratorId, DraggedSelection, DraggedTab, MultiWorkspace, PathList, SerializedPathList,
+    CollaboratorId, DraggedSelection, DraggedTab, PathList, SerializedPathList,
     ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace, WorkspaceId,
     dock::{DockPosition, Panel, PanelEvent},
     item::{ItemEvent, ItemHandle},
@@ -1699,6 +1699,7 @@ impl AgentPanel {
         if workspace
             .panel::<Self>(cx)
             .is_some_and(|panel| panel.read(cx).enabled(cx))
+            && !crate::agent_companion_window::toggle_focus(workspace, window, cx)
         {
             workspace.toggle_panel_focus::<Self>(window, cx);
         }
@@ -1713,6 +1714,7 @@ impl AgentPanel {
         if workspace
             .panel::<Self>(cx)
             .is_some_and(|panel| panel.read(cx).enabled(cx))
+            && !crate::agent_companion_window::focus_agent_panel(workspace, cx)
         {
             workspace.focus_panel::<Self>(window, cx);
         }
@@ -1727,6 +1729,7 @@ impl AgentPanel {
         if workspace
             .panel::<Self>(cx)
             .is_some_and(|panel| panel.read(cx).enabled(cx))
+            && !crate::agent_companion_window::toggle_focus(workspace, window, cx)
         {
             if !workspace.toggle_panel_focus::<Self>(window, cx) {
                 workspace.close_panel::<Self>(window, cx);
@@ -2839,7 +2842,7 @@ impl AgentPanel {
         ));
         let workspace = self.workspace.clone();
         let panel = cx.weak_entity();
-        let handle = window.window_handle().downcast::<MultiWorkspace>();
+        let handle = workspace::multi_workspace_window(window, cx);
         let project_name = workspace.upgrade().and_then(|workspace| {
             workspace
                 .read(cx)
@@ -2888,14 +2891,11 @@ impl AgentPanel {
                 this.dismiss_terminal_notification_if_visible(terminal_id, window, cx);
             });
         let multi_workspace_subscription =
-            window
-                .root::<MultiWorkspace>()
-                .flatten()
-                .map(|multi_workspace| {
-                    cx.observe_in(&multi_workspace, window, move |this, _, window, cx| {
-                        this.dismiss_terminal_notification_if_visible(terminal_id, window, cx);
-                    })
-                });
+            workspace::multi_workspace_for_window(window, cx).map(|multi_workspace| {
+                cx.observe_in(&multi_workspace, window, move |this, _, window, cx| {
+                    this.dismiss_terminal_notification_if_visible(terminal_id, window, cx);
+                })
+            });
         let agent_panel_subscription = cx.subscribe_in(
             &this_panel,
             window,
@@ -2967,7 +2967,7 @@ impl AgentPanel {
         let Some(workspace) = self.workspace.upgrade() else {
             return false;
         };
-        if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
+        if let Some(multi_workspace) = workspace::multi_workspace_for_window(window, cx) {
             let multi_workspace = multi_workspace.read(cx);
             if multi_workspace.workspace() != &workspace {
                 return false;
@@ -2992,7 +2992,7 @@ impl AgentPanel {
             return false;
         }
 
-        if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
+        if let Some(multi_workspace) = workspace::multi_workspace_for_window(window, cx) {
             let multi_workspace = multi_workspace.read(cx);
             if include_threads_list
                 && multi_workspace.sidebar_open()
@@ -5130,6 +5130,10 @@ impl Panel for AgentPanel {
         "AgentPanel"
     }
 
+    fn renders_in_companion_window() -> bool {
+        true
+    }
+
     fn panel_key() -> &'static str {
         AGENT_PANEL_KEY
     }
@@ -7186,6 +7190,7 @@ mod tests {
     use project::{Project, WorktreePaths};
     use settings::{SettingsStore, WorkingDirectory};
     use std::any::Any;
+    use workspace::MultiWorkspace;
 
     use serde_json::json;
     use std::path::{Path, PathBuf};

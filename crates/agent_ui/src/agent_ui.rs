@@ -1,3 +1,4 @@
+mod agent_companion_window;
 mod agent_configuration;
 pub mod agent_connection_store;
 mod agent_diff;
@@ -316,6 +317,9 @@ actions!(
         OpenActiveThreadAsMarkdown,
         /// Opens the agent diff view to review changes.
         OpenAgentDiff,
+        /// Opens a separate window with the threads sidebar and the agent panel, for example for a
+        /// second display, or closes it and moves them back into the workspace window.
+        ToggleCompanionWindow,
         /// Copies the current thread to the clipboard as JSON for debugging.
         CopyThreadToClipboard,
         /// Loads a thread from the clipboard JSON for debugging.
@@ -683,6 +687,7 @@ pub fn init(
         init_language_model_settings(cx);
     }
     agent_panel::init(cx);
+    agent_companion_window::init(cx);
     context_server_configuration::init(language_registry, fs.clone(), cx);
     thread_metadata_store::init(cx);
     terminal_thread_metadata_store::init(cx);
