@@ -17226,6 +17226,200 @@ pub(crate) mod tests {
         })
     }
 
+    async fn render_completed_terminal_card<'a>(
+        user_settings: &str,
+        raw_input: serde_json::Value,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<ThreadView>, &'a mut VisualTestContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(user_settings, cx)
+                    .expect("terminal card settings");
+            });
+        });
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new("tool")
+                        .title("ls -la")
+                        .kind(acp_v2::ToolKind::Execute)
+                        .status(acp_v2::ToolCallStatus::Completed)
+                        .raw_input(raw_input)
+                        .content(vec![acp_v2::ToolCallContent::Terminal(
+                            acp_v2::Terminal::new("terminal"),
+                        )]),
+                    cx,
+                )
+                .expect("terminal tool call");
+        });
+        cx.run_until_parked();
+        (thread_view, cx)
+    }
+
+    #[gpui::test]
+    async fn test_terminal_card_title_description_shows_command_only_when_expanded(
+        cx: &mut TestAppContext,
+    ) {
+        let (thread_view, cx) = render_completed_terminal_card(
+            r#"{ "agent": { "terminal_card_title": "description", "expand_terminal_card": false } }"#,
+            serde_json::json!({ "command": "ls -la", "description": "List files" }),
+            cx,
+        )
+        .await;
+        assert!(
+            cx.debug_bounds("terminal-tool-command-description")
+                .is_some()
+        );
+        assert!(cx.debug_bounds("terminal-tool-command").is_none());
+
+        let entry_state = thread_view.read_with(cx, |view, _| view.entry_view_state.clone());
+        let toggle_expansion = |cx: &mut VisualTestContext| {
+            entry_state.update(cx, |state, _cx| {
+                state.toggle_tool_call_expansion(&acp_v2::ToolCallId::new("tool"));
+            });
+            thread_view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        };
+        toggle_expansion(cx);
+        assert!(
+            cx.debug_bounds("terminal-tool-command-description")
+                .is_some()
+        );
+        assert!(cx.debug_bounds("terminal-tool-command").is_some());
+
+        toggle_expansion(cx);
+        assert!(cx.debug_bounds("terminal-tool-command").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_terminal_card_title_command_mode_ignores_description(cx: &mut TestAppContext) {
+        let (_thread_view, cx) = render_completed_terminal_card(
+            r#"{ "agent": { "expand_terminal_card": false } }"#,
+            serde_json::json!({ "command": "ls -la", "description": "List files" }),
+            cx,
+        )
+        .await;
+        assert!(
+            cx.debug_bounds("terminal-tool-command-description")
+                .is_none()
+        );
+        assert!(cx.debug_bounds("terminal-tool-command").is_some());
+    }
+
+    #[gpui::test]
+    async fn test_terminal_card_title_without_description_falls_back_to_command(
+        cx: &mut TestAppContext,
+    ) {
+        for raw_input in [
+            serde_json::json!({ "command": "ls -la" }),
+            serde_json::json!({ "command": "ls -la", "description": "   " }),
+            serde_json::json!({ "command": "ls -la", "description": 42 }),
+        ] {
+            let (_thread_view, cx) = render_completed_terminal_card(
+                r#"{ "agent": { "terminal_card_title": "description", "expand_terminal_card": false } }"#,
+                raw_input.clone(),
+                cx,
+            )
+            .await;
+            assert!(
+                cx.debug_bounds("terminal-tool-command-description")
+                    .is_none(),
+                "no description expected for {raw_input}"
+            );
+            assert!(
+                cx.debug_bounds("terminal-tool-command").is_some(),
+                "command expected for {raw_input}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_terminal_card_title_description_shows_command_while_awaiting_permission(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(
+                        r#"{ "agent": { "terminal_card_title": "description", "expand_terminal_card": false } }"#,
+                        cx,
+                    )
+                    .expect("terminal card settings");
+            });
+        });
+        let command = "ls -la";
+        let terminal_id = acp_v1::TerminalId::new("terminal");
+        let tool_call_id = acp_v2::ToolCallId::new("tool");
+        let permission_options =
+            ToolPermissionContext::new(TerminalTool::NAME, vec![command.to_string()])
+                .build_permission_options();
+        let connection =
+            StubAgentConnection::new().with_permission_requests(HashMap::from_iter([(
+                tool_call_id.clone(),
+                permission_options,
+            )]));
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(
+            acp_v1::ToolCall::new(acp_v1::ToolCallId::new(tool_call_id.0.clone()), command)
+                .kind(acp_v1::ToolKind::Execute)
+                .status(acp_v1::ToolCallStatus::Pending)
+                .raw_input(serde_json::json!({ "command": command, "description": "List files" }))
+                .content(vec![acp_v1::ToolCallContent::Terminal(
+                    acp_v1::Terminal::new(terminal_id.clone()),
+                )]),
+        )]);
+
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let terminal = cx.new(|cx| {
+            terminal::TerminalBuilder::new_display_only(
+                Default::default(),
+                terminal::terminal_settings::AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                util::paths::PathStyle::local(),
+            )
+            .subscribe(cx)
+        });
+        thread.update(cx, |thread, cx| {
+            thread.register_terminal_created(
+                acp_v2::TerminalId::new(terminal_id.0.clone()),
+                command.to_string(),
+                None,
+                None,
+                terminal,
+                cx,
+            );
+        });
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("List the files", window, cx);
+        });
+        thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        assert!(!thread_view.read_with(cx, |view, cx| {
+            view.entry_view_state
+                .read(cx)
+                .is_tool_call_expanded(&tool_call_id)
+        }));
+        assert!(
+            cx.debug_bounds("terminal-tool-command-description")
+                .is_some()
+        );
+        assert!(cx.debug_bounds("terminal-tool-command").is_some());
+    }
+
     #[gpui::test]
     async fn test_terminal_snapshots_reuse_the_read_only_tool_view(cx: &mut TestAppContext) {
         init_test(cx);

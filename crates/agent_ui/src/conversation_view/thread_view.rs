@@ -45,7 +45,7 @@ use language_model::{
 };
 use notifications::status_toast::StatusToast;
 use project::ResolvedPath;
-use settings::update_settings_file_with_completion;
+use settings::{TerminalCardTitle, update_settings_file_with_completion};
 use ui::{
     ButtonLike, CalloutBorderPosition, Checkbox, Indicator, SpinnerLabel, SpinnerVariant,
     SplitButton, SplitButtonStyle, Tab, ToggleState,
@@ -897,6 +897,18 @@ impl ToolCallLayout {
             ToolCallLayout::Floating => "floating",
         }
     }
+}
+
+/// Agents such as Claude Code send a short summary of the command next to it in
+/// the tool call's raw input.
+fn terminal_command_description(tool_call: &ToolCall) -> Option<SharedString> {
+    let description = tool_call
+        .raw_input
+        .as_ref()?
+        .get("description")?
+        .as_str()?
+        .trim();
+    (!description.is_empty()).then(|| SharedString::from(description.to_string()))
 }
 
 fn full_path_for_empty_project_path(file: &dyn language::File, cx: &App) -> Option<String> {
@@ -4530,6 +4542,16 @@ impl ThreadView {
             return None;
         };
         thread.tool_call(&subject.tool_call.tool_call_id)
+    }
+
+    fn is_tool_call_awaiting_generic_permission(&self, tool_call: &ToolCall, cx: &App) -> bool {
+        let thread = self.thread.read(cx);
+        thread.pending_permission_requests().any(|request| {
+            request.generic_request().is_some_and(|request| {
+                Self::permission_tool_call(thread, request)
+                    .is_some_and(|(_, subject)| subject.id == tool_call.id)
+            })
+        })
     }
 
     fn render_generic_tool_permissions(
@@ -9738,6 +9760,7 @@ impl ThreadView {
             .visible_on_hover(group.clone());
 
         v_flex()
+            .debug_selector(|| "terminal-tool-command".to_string())
             .group(group)
             .relative()
             .p_1p5()
@@ -9821,6 +9844,33 @@ impl ThreadView {
             .entry_view_state
             .read(cx)
             .is_tool_call_expanded(&tool_call.id);
+
+        let command_description = (AgentSettings::get_global(cx).terminal_card_title
+            == TerminalCardTitle::Description)
+            .then(|| terminal_command_description(tool_call))
+            .flatten();
+        // The user must see the actual command before approving it. Embedded
+        // subagent cards render no generic permission buttons of their own, so
+        // the thread's pending requests are checked in addition to
+        // `needs_confirmation`.
+        let show_command = command_description.is_none()
+            || is_expanded
+            || needs_confirmation
+            || layout == ToolCallLayout::Floating
+            || self.is_tool_call_awaiting_generic_permission(tool_call, cx);
+        let command_element = match command_description {
+            Some(description) => v_flex()
+                .child(
+                    div()
+                        .debug_selector(|| "terminal-tool-command-description".to_string())
+                        .px_1p5()
+                        .pt_1()
+                        .when(!show_command, |this| this.pb_1p5())
+                        .child(Label::new(description).size(LabelSize::Small)),
+                )
+                .when(show_command, |this| this.child(command_element)),
+            None => command_element,
+        };
 
         let truncated_tooltip = truncated_output.then(|| {
             if let Some(output) = output {
