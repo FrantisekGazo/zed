@@ -2160,6 +2160,7 @@ async fn test_restore_serialized_archive_view_does_not_panic(cx: &mut TestAppCon
         active_view: SerializedSidebarView::History,
         show_recent_only: false,
         show_current_project_only: false,
+        unread_threads: Vec::new(),
     })
     .expect("serialization should succeed");
 
@@ -20102,7 +20103,10 @@ async fn test_current_project_threads_only_lists_active_worktree(cx: &mut TestAp
         }),
     )
     .await;
-    for (path, branch) in [("/wt-feature-a", "feature-a"), ("/wt-feature-b", "feature-b")] {
+    for (path, branch) in [
+        ("/wt-feature-a", "feature-a"),
+        ("/wt-feature-b", "feature-b"),
+    ] {
         fs.add_linked_worktree_for_repo(
             Path::new("/project/.git"),
             false,
@@ -20192,6 +20196,36 @@ async fn test_current_project_threads_only_lists_active_worktree(cx: &mut TestAp
             "  Feature A Thread {wt-feature-a}",
         ]
     );
+
+    set_current_project_keeps_active_threads(cx);
+    let feature_b_thread_id =
+        thread_id_for(&acp::SessionId::new(Arc::from("feature-b-thread")), cx);
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar
+            .contents
+            .notified_threads
+            .insert(feature_b_thread_id);
+        sidebar.update_entries(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            //
+            "v [project]",
+            "  Feature B Thread {wt-feature-b} (!)",
+            "  Feature A Thread {wt-feature-a}",
+        ],
+        "an unread thread of another worktree stays listed"
+    );
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar
+            .contents
+            .notified_threads
+            .remove(&feature_b_thread_id);
+        sidebar.update_entries(cx);
+    });
+    cx.run_until_parked();
 
     multi_workspace.update_in(cx, |multi_workspace, window, cx| {
         multi_workspace.activate(main_workspace, None, window, cx);
@@ -20387,4 +20421,221 @@ fn updated_entries(sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext) 
     sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
     cx.run_until_parked();
     visible_entries_as_strings(sidebar, cx)
+}
+
+fn set_current_project_keeps_active_threads(cx: &mut gpui::VisualTestContext) {
+    cx.update(|_, cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store
+                .set_user_settings(
+                    r#"{"agent": {"threads_sidebar": {"current_project_keeps_active_threads": true}}}"#,
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn test_current_project_threads_keeps_unread_threads_of_other_projects(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    save_my_and_other_project_threads(&multi_workspace, cx);
+    let other_paths = PathList::new(&[PathBuf::from("/other-project")]);
+    save_thread_metadata_with_main_paths(
+        "other-unread-thread",
+        "Other Unread Thread",
+        other_paths.clone(),
+        other_paths,
+        hours_ago(3),
+        cx,
+    );
+    let unread_thread_id =
+        thread_id_for(&acp::SessionId::new(Arc::from("other-unread-thread")), cx);
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.contents.notified_threads.insert(unread_thread_id);
+        sidebar.update_entries(cx);
+    });
+    toggle_current_project_threads(&sidebar, cx);
+    let current_project_only = vec![
+        //
+        "v [my-project]",
+        "  My Thread",
+    ];
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        current_project_only,
+        "the setting is off by default"
+    );
+
+    set_current_project_keeps_active_threads(cx);
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            //
+            "v [my-project]",
+            "  My Thread",
+            "v [other-project]",
+            "  Other Unread Thread (!)",
+        ]
+    );
+
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.contents.notified_threads.remove(&unread_thread_id);
+        sidebar.update_entries(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        current_project_only
+    );
+}
+
+#[gpui::test]
+async fn test_current_project_threads_keeps_collapsed_project_with_unread_thread(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let collapsed_paths = PathList::new(&[PathBuf::from("/collapsed-project")]);
+    multi_workspace.update(cx, |multi_workspace, _cx| {
+        multi_workspace.test_add_project_group(workspace::ProjectGroup {
+            key: ProjectGroupKey::new(None, collapsed_paths.clone()),
+            workspaces: Vec::new(),
+            expanded: false,
+        });
+    });
+    for (session_id, title, paths) in [
+        (
+            "my-thread",
+            "My Thread",
+            PathList::new(&[PathBuf::from("/my-project")]),
+        ),
+        ("collapsed-thread", "Collapsed Thread", collapsed_paths),
+    ] {
+        save_thread_metadata_with_main_paths(
+            session_id,
+            title,
+            paths.clone(),
+            paths,
+            hours_ago(1),
+            cx,
+        );
+    }
+    multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
+    cx.run_until_parked();
+    set_current_project_keeps_active_threads(cx);
+    toggle_current_project_threads(&sidebar, cx);
+    let current_project_only = vec![
+        //
+        "v [my-project]",
+        "  My Thread",
+    ];
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        current_project_only
+    );
+
+    let collapsed_thread_id =
+        thread_id_for(&acp::SessionId::new(Arc::from("collapsed-thread")), cx);
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar
+            .contents
+            .notified_threads
+            .insert(collapsed_thread_id);
+        sidebar.update_entries(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            //
+            "v [my-project]",
+            "  My Thread",
+            "> [collapsed-project]",
+        ]
+    );
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(sidebar.contents.entries.iter().any(|entry| matches!(
+            entry,
+            ListEntry::ProjectHeader {
+                has_notifications: true,
+                ..
+            }
+        )));
+    });
+}
+
+#[gpui::test]
+async fn test_unread_threads_are_persisted(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    save_my_and_other_project_threads(&multi_workspace, cx);
+    let my_thread_id = thread_id_for(&acp::SessionId::new(Arc::from("my-thread")), cx);
+    let unknown_thread_id = ThreadId::new();
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.contents.notified_threads.insert(my_thread_id);
+        sidebar.update_entries(cx);
+    });
+    cx.run_until_parked();
+    let serialized = sidebar
+        .read_with(cx, |sidebar, cx| sidebar.serialized_state(cx))
+        .expect("serialized_state should return Some");
+
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.contents.notified_threads.clear();
+        sidebar.update_entries(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            //
+            "v [my-project]",
+            "  My Thread",
+            "v [other-project]",
+            "  Other Thread",
+        ]
+    );
+
+    // Restore the way workspace startup does, from inside a `MultiWorkspace` update.
+    let mut serialized_state: serde_json::Value =
+        serde_json::from_str(&serialized).expect("serialized state should be JSON");
+    serialized_state["unread_threads"]
+        .as_array_mut()
+        .expect("unread threads should be serialized")
+        .push(serde_json::to_value(unknown_thread_id).expect("thread id should serialize"));
+    let serialized = serialized_state.to_string();
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        if let Some(sidebar) = multi_workspace.sidebar() {
+            sidebar.restore_serialized_state(&serialized, window, cx);
+        }
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            //
+            "v [my-project]",
+            "  My Thread (!)",
+            "v [other-project]",
+            "  Other Thread",
+        ]
+    );
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(sidebar.contents.notified_threads.contains(&my_thread_id));
+        assert!(
+            !sidebar.restored_unread_threads.contains(&unknown_thread_id),
+            "an unread thread that no longer exists is dropped"
+        );
+    });
 }

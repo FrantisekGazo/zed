@@ -91,6 +91,12 @@ pub struct ThreadsSidebarSettingsContent {
     /// Default: 24
     #[schemars(range(min = 1))]
     pub recent_hours: Option<u32>,
+    /// Whether the threads sidebar's "Current Project" filter keeps listing
+    /// threads from other projects and worktrees that are running, waiting for
+    /// you, or unread.
+    ///
+    /// Default: false
+    pub current_project_keeps_active_threads: Option<bool>,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -484,6 +490,15 @@ impl AgentSettingsContent {
 
     pub fn set_threads_sidebar_recent_hours(&mut self, recent_hours: Option<u32>) {
         self.threads_sidebar.get_or_insert_default().recent_hours = recent_hours;
+    }
+
+    pub fn set_threads_sidebar_current_project_keeps_active_threads(
+        &mut self,
+        keeps_active_threads: Option<bool>,
+    ) {
+        self.threads_sidebar
+            .get_or_insert_default()
+            .current_project_keeps_active_threads = keeps_active_threads;
     }
 
     pub fn set_threads_sidebar_auto_open(&mut self, auto_open: Option<bool>) {

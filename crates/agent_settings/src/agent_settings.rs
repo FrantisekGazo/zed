@@ -266,6 +266,7 @@ pub struct ThreadsSidebarSettings {
     pub default_width: Pixels,
     pub group_by: ThreadsSidebarGroupBy,
     pub recent_hours: u32,
+    pub current_project_keeps_active_threads: bool,
 }
 
 impl AgentSettings {
@@ -789,6 +790,9 @@ impl Settings for AgentSettings {
                     .clamp(THREADS_LIST_MIN_WIDTH, THREADS_LIST_MAX_WIDTH),
                 group_by: threads_sidebar.group_by.unwrap(),
                 recent_hours: threads_sidebar.recent_hours.unwrap().max(1),
+                current_project_keeps_active_threads: threads_sidebar
+                    .current_project_keeps_active_threads
+                    .unwrap(),
             },
             default_width: agent.default_width.unwrap().into_gpui(),
             default_height: agent.default_height.unwrap().into_gpui(),
