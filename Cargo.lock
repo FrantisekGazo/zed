@@ -525,6 +525,7 @@ dependencies = [
  "project",
  "prompt_store",
  "proto",
+ "rand 0.9.4",
  "release_channel",
  "remote",
  "remote_connection",
