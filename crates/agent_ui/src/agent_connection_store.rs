@@ -87,6 +87,8 @@ impl ActiveAcpConnection {
 pub struct AgentConnectionStore {
     project: Entity<Project>,
     entries: HashMap<Agent, Entity<AgentConnectionEntry>>,
+    /// Newer versions of agents, reported while their current connection was starting.
+    new_versions_available: HashMap<Agent, SharedString>,
     owned_connections: Vec<Weak<dyn AgentConnection>>,
     shutdown: Option<watch::Sender<()>>,
     _subscriptions: Vec<Subscription>,
@@ -106,6 +108,7 @@ impl AgentConnectionStore {
         Self {
             project,
             entries: HashMap::default(),
+            new_versions_available: HashMap::default(),
             owned_connections: Vec::new(),
             shutdown: Some(shutdown),
             _subscriptions: vec![subscription, quit],
@@ -130,6 +133,10 @@ impl AgentConnectionStore {
 
     pub fn entry(&self, key: &Agent) -> Option<&Entity<AgentConnectionEntry>> {
         self.entries.get(key)
+    }
+
+    pub fn new_version_available(&self, key: &Agent) -> Option<SharedString> {
+        self.new_versions_available.get(key).cloned()
     }
 
     pub fn connection_status(&self, key: &Agent, cx: &App) -> AgentConnectionStatus {
@@ -202,6 +209,7 @@ impl AgentConnectionStore {
         });
 
         self.entries.insert(key.clone(), entry.clone());
+        self.new_versions_available.remove(&key);
         cx.notify();
 
         cx.spawn({
@@ -258,23 +266,41 @@ impl AgentConnectionStore {
                         continue;
                     };
 
-                    this.update(cx, move |this, cx| {
-                        if this.entries.get(&key) != entry.upgrade().as_ref() {
-                            return;
-                        }
+                    let keeps_connection = this
+                        .update(cx, |this, cx| {
+                            let Some(entry) = entry.upgrade() else {
+                                return false;
+                            };
+                            if this.entries.get(&key) != Some(&entry) {
+                                return false;
+                            }
 
-                        entry
-                            .update(cx, move |_entry, cx| {
-                                cx.emit(AgentConnectionEntryEvent::NewVersionAvailable(
-                                    version.into(),
-                                ));
-                            })
-                            .ok();
-                        this.entries.remove(&key);
-                        cx.notify();
-                    })
-                    .ok();
-                    break;
+                            let version = SharedString::from(version);
+                            // Starting the agent again on this connection, e.g. to log in,
+                            // reports the same version again.
+                            if this.new_versions_available.get(&key) == Some(&version) {
+                                return true;
+                            }
+                            // A version reported while connecting is newer than the one being
+                            // started, so the connection stays shared until the user updates.
+                            let keeps_connection =
+                                matches!(entry.read(cx), AgentConnectionEntry::Connecting { .. });
+                            if keeps_connection {
+                                this.new_versions_available
+                                    .insert(key.clone(), version.clone());
+                            } else {
+                                this.entries.remove(&key);
+                            }
+                            entry.update(cx, move |_entry, cx| {
+                                cx.emit(AgentConnectionEntryEvent::NewVersionAvailable(version));
+                            });
+                            cx.notify();
+                            keeps_connection
+                        })
+                        .unwrap_or(false);
+                    if !keeps_connection {
+                        break;
+                    }
                 }
             }
         })
@@ -385,7 +411,7 @@ impl AgentConnectionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation_view::tests::{StubAgentServer, init_test};
+    use crate::conversation_view::tests::{OutdatedAgentServer, StubAgentServer, init_test};
     use acp_thread::StubAgentConnection;
     use fs::FakeFs;
     use gpui::TestAppContext;
@@ -470,6 +496,57 @@ mod tests {
             drop(other_view);
             drop(connected);
         }
+    }
+
+    #[gpui::test]
+    async fn test_version_reported_while_connecting_keeps_connection(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", serde_json::json!({})).await;
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        let store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
+        let (server, release) = OutdatedAgentServer::new(StubAgentConnection::new(), "2.0.0");
+        let reporter = server.reporter();
+
+        let entry = store.update(cx, |store, cx| {
+            store.request_connection(Agent::Stub, Rc::new(server), cx)
+        });
+        cx.run_until_parked();
+        release.send(()).expect("connection is pending");
+        entry
+            .read_with(cx, |entry, _| entry.wait_for_connection())
+            .await
+            .expect("connected");
+        cx.run_until_parked();
+
+        store.read_with(cx, |store, cx| {
+            assert_eq!(store.entry(&Agent::Stub), Some(&entry));
+            assert_eq!(
+                store.connection_status(&Agent::Stub, cx),
+                AgentConnectionStatus::Connected
+            );
+            assert_eq!(
+                store.new_version_available(&Agent::Stub).as_deref(),
+                Some("2.0.0")
+            );
+        });
+
+        reporter.report_version("2.0.0");
+        cx.run_until_parked();
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.entry(&Agent::Stub), Some(&entry));
+        });
+
+        store.update(cx, |store, cx| {
+            store.restart_connection(
+                Agent::Stub,
+                Rc::new(StubAgentServer::new(StubAgentConnection::new())),
+                cx,
+            );
+        });
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.new_version_available(&Agent::Stub), None);
+        });
     }
 
     struct PendingAgentServer {

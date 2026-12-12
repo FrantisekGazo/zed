@@ -13873,22 +13873,22 @@ impl ThreadView {
         )
     }
 
+    pub(crate) fn dismiss_new_version_callout(&mut self, cx: &mut Context<Self>) {
+        self.new_server_version_available = None;
+        cx.notify();
+    }
+
     fn render_new_version_callout(&self, version: &SharedString, cx: &mut Context<Self>) -> Div {
         let server_view = self.server_view.clone();
-        let has_version = !version.is_empty();
-        let title = if has_version {
-            "New Version Available"
+        let title = if version.is_empty() {
+            format!("{} update available", self.agent_display_name)
         } else {
-            "Agent Update Available"
-        };
-        let button_label = if has_version {
-            format!("Update to v{}", version)
-        } else {
-            "Reconnect".to_string()
+            format!("{} {} available", self.agent_display_name, version)
         };
 
         v_flex().w_full().justify_end().child(
             h_flex()
+                .debug_selector(|| "new-version-callout".into())
                 .p_2()
                 .pr_3()
                 .w_full()
@@ -13908,12 +13908,19 @@ impl ThreadView {
                         .child(Label::new(title).size(LabelSize::Small)),
                 )
                 .child(
-                    Button::new("update-button", button_label)
+                    Button::new("dismiss-update-button", "Not now")
+                        .label_size(LabelSize::Small)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dismiss_new_version_callout(cx);
+                        })),
+                )
+                .child(
+                    Button::new("update-button", "Update now")
                         .label_size(LabelSize::Small)
                         .style(ButtonStyle::Tinted(TintColor::Accent))
                         .on_click(move |_, window, cx| {
                             server_view
-                                .update(cx, |view, cx| view.reset(window, cx))
+                                .update(cx, |view, cx| view.update_agent(window, cx))
                                 .ok();
                         }),
                 ),
