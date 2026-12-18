@@ -43,14 +43,6 @@ impl GithubBinaryMetadata {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DownloadProgress {
-    Downloading { downloaded: u64, total: Option<u64> },
-    Extracting,
-}
-
-pub type DownloadProgressCallback = Arc<dyn Fn(DownloadProgress) + Send + Sync>;
-
 pub fn download_server_binary(
     executor: &BackgroundExecutor,
     http_client: Arc<dyn HttpClient>,
@@ -59,112 +51,80 @@ pub fn download_server_binary(
     destination_path: &Path,
     asset_kind: AssetKind,
 ) -> Task<Result<()>> {
-    download_server_binary_with_progress(
+    download_server_asset(
         executor,
         http_client,
         url,
         digest,
         destination_path,
-        asset_kind,
-        None,
+        ServerAsset::Archive(asset_kind),
     )
 }
 
-pub fn download_server_binary_with_progress(
-    executor: &BackgroundExecutor,
-    http_client: Arc<dyn HttpClient>,
-    url: &str,
-    digest: Option<&str>,
-    destination_path: &Path,
-    asset_kind: AssetKind,
-    on_progress: Option<DownloadProgressCallback>,
-) -> Task<Result<()>> {
-    spawn_download(
-        executor,
-        http_client,
-        url,
-        digest,
-        destination_path,
-        DownloadedAsset::Archive(asset_kind),
-        on_progress,
-    )
-}
-
-pub fn download_server_raw_binary(
-    executor: &BackgroundExecutor,
-    http_client: Arc<dyn HttpClient>,
-    url: &str,
-    digest: Option<&str>,
-    destination_path: &Path,
-    binary_file_name: &str,
-) -> Task<Result<()>> {
-    download_server_raw_binary_with_progress(
-        executor,
-        http_client,
-        url,
-        digest,
-        destination_path,
-        binary_file_name,
-        None,
-    )
-}
-
-pub fn download_server_raw_binary_with_progress(
-    executor: &BackgroundExecutor,
-    http_client: Arc<dyn HttpClient>,
-    url: &str,
-    digest: Option<&str>,
-    destination_path: &Path,
-    binary_file_name: &str,
-    on_progress: Option<DownloadProgressCallback>,
-) -> Task<Result<()>> {
-    spawn_download(
-        executor,
-        http_client,
-        url,
-        digest,
-        destination_path,
-        DownloadedAsset::RawBinary(binary_file_name.to_owned()),
-        on_progress,
-    )
-}
-
-enum DownloadedAsset {
+#[derive(Debug, PartialEq, Eq)]
+pub enum ServerAsset {
     Archive(AssetKind),
     RawBinary(String),
 }
 
-fn spawn_download(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadProgress {
+    Downloading { downloaded: u64, total: Option<u64> },
+    Extracting,
+}
+
+pub type DownloadProgressCallback = Arc<dyn Fn(DownloadProgress) + Send + Sync>;
+
+pub fn download_server_asset(
     executor: &BackgroundExecutor,
     http_client: Arc<dyn HttpClient>,
     url: &str,
     digest: Option<&str>,
     destination_path: &Path,
-    downloaded_asset: DownloadedAsset,
+    asset: ServerAsset,
+) -> Task<Result<()>> {
+    download_server_asset_with_progress(
+        executor,
+        http_client,
+        url,
+        digest,
+        destination_path,
+        asset,
+        None,
+    )
+}
+
+pub fn download_server_asset_with_progress(
+    executor: &BackgroundExecutor,
+    http_client: Arc<dyn HttpClient>,
+    url: &str,
+    digest: Option<&str>,
+    destination_path: &Path,
+    asset: ServerAsset,
     on_progress: Option<DownloadProgressCallback>,
 ) -> Task<Result<()>> {
     let url = url.to_owned();
     let digest = digest.map(ToOwned::to_owned);
     let destination_path = destination_path.to_owned();
     executor.spawn(async move {
-        download_server_asset(
+        download_to_directory(
             &*http_client,
             &url,
             digest.as_deref(),
             &destination_path,
-            downloaded_asset,
+            asset,
             on_progress.as_deref(),
         )
         .await
     })
 }
 
-async fn download_server_asset(
+async fn download_to_directory(
     http_client: &dyn HttpClient,
     url: &str,
     digest: Option<&str>,
     destination_path: &Path,
-    downloaded_asset: DownloadedAsset,
+    asset: ServerAsset,
     on_progress: Option<&(dyn Fn(DownloadProgress) + Send + Sync)>,
 ) -> Result<()> {
     log::info!("downloading {url} into {destination_path:?}");
@@ -197,8 +157,8 @@ async fn download_server_asset(
         .with_context(|| format!("creating staging directory in {destination_parent:?}"))?;
     let staged_path = staging_directory.path().join("download");
 
-    match downloaded_asset {
-        DownloadedAsset::Archive(asset_kind) => {
+    match asset {
+        ServerAsset::Archive(asset_kind) => {
             download_and_extract(
                 response.body_mut(),
                 digest,
@@ -210,7 +170,7 @@ async fn download_server_asset(
             )
             .await?
         }
-        DownloadedAsset::RawBinary(binary_file_name) => {
+        ServerAsset::RawBinary(binary_file_name) => {
             async_fs::create_dir(&staged_path)
                 .await
                 .with_context(|| format!("creating directory {staged_path:?}"))?;
@@ -501,13 +461,13 @@ mod tests {
             body: contents,
         };
 
-        download_server_raw_binary(
+        download_server_asset(
             &executor,
             Arc::new(client),
             "https://example.com/agent-binary",
             Some(&expected_sha_256),
             &destination_path,
-            "agent-binary",
+            ServerAsset::RawBinary("agent-binary".into()),
         )
         .await
         .unwrap();
@@ -538,13 +498,13 @@ mod tests {
             body: b"rate limit exceeded".to_vec(),
         };
 
-        let error = download_server_raw_binary(
+        let error = download_server_asset(
             &executor,
             Arc::new(client),
             "https://example.com/agent-binary",
             None,
             &destination_path,
-            "agent-binary",
+            ServerAsset::RawBinary("agent-binary".into()),
         )
         .await
         .unwrap_err();
@@ -568,13 +528,13 @@ mod tests {
             body: b"some binary".to_vec(),
         };
 
-        let error = download_server_raw_binary(
+        let error = download_server_asset(
             &executor,
             Arc::new(client),
             "https://example.com/agent-binary",
             Some("0000000000000000000000000000000000000000000000000000000000000000"),
             &destination_path,
-            "agent-binary",
+            ServerAsset::RawBinary("agent-binary".into()),
         )
         .await
         .unwrap_err();
@@ -652,13 +612,13 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
 
-        download_server_raw_binary_with_progress(
+        download_server_asset_with_progress(
             &executor,
             Arc::new(UnknownLengthResponseClient { body: contents }),
             "https://example.com/agent-binary",
             None,
             &temp_dir.path().join("v_1"),
-            "agent-binary",
+            ServerAsset::RawBinary("agent-binary".into()),
             Some(Arc::new({
                 let reports = reports.clone();
                 move |progress| reports.lock().unwrap().push(progress)
@@ -689,7 +649,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
 
-        let result = download_server_binary_with_progress(
+        let result = download_server_asset_with_progress(
             &executor,
             Arc::new(StaticResponseClient {
                 status: 404,
@@ -698,7 +658,7 @@ mod tests {
             "https://example.com/agent.zip",
             None,
             &temp_dir.path().join("v_1"),
-            AssetKind::Zip,
+            ServerAsset::Archive(AssetKind::Zip),
             Some(Arc::new({
                 let reports = reports.clone();
                 move |progress| reports.lock().unwrap().push(progress)
@@ -723,13 +683,13 @@ mod tests {
         let destination_path = temp_dir.path().join("v_1");
         let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
 
-        download_server_binary_with_progress(
+        download_server_asset_with_progress(
             &executor,
             Arc::new(client),
             "https://example.com/agent.zip",
             None,
             &destination_path,
-            AssetKind::Zip,
+            ServerAsset::Archive(AssetKind::Zip),
             Some(Arc::new({
                 let reports = reports.clone();
                 move |progress| reports.lock().unwrap().push(progress)
@@ -784,13 +744,13 @@ mod tests {
             body: b"binary".to_vec(),
         };
 
-        download_server_raw_binary(
+        download_server_asset(
             &executor,
             Arc::new(client),
             "https://example.com/agent-binary",
             None,
             &destination_path,
-            "agent-binary",
+            ServerAsset::RawBinary("agent-binary".into()),
         )
         .await
         .unwrap();
