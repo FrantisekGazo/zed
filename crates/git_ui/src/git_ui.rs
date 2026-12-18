@@ -52,6 +52,7 @@ mod git_panel_settings;
 pub mod git_picker;
 mod git_runtime_diagnostics;
 mod git_timestamp;
+pub mod image_diff_view;
 pub mod multi_diff_view;
 pub mod picker_prompt;
 pub mod project_diff;
@@ -364,8 +365,15 @@ fn open_file_diff(
     cx: &mut App,
 ) {
     window.defer(cx, move |window, cx| {
-        SoloDiffView::open_or_focus(entry, repository, diff_base, workspace.clone(), window, cx)
-            .detach_and_notify_err(workspace, window, cx);
+        solo_diff_view::open_file_diff_for_entry(
+            entry,
+            repository,
+            diff_base,
+            workspace.clone(),
+            window,
+            cx,
+        )
+        .detach_and_notify_err(workspace, window, cx);
     });
 }
 
