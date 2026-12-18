@@ -11,7 +11,7 @@ use anyhow::{Context as _, Result, bail};
 use collections::{HashMap, HashSet};
 use fs::{FileLock, FileLockKind, Fs, RemoveOptions, RenameOptions};
 use futures::StreamExt;
-use github_releases::AssetKind;
+use github_releases::{AssetKind, DownloadProgress, DownloadProgressCallback};
 use gpui::{
     AppContext as _, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription, Task,
     TaskExt,
@@ -1568,6 +1568,29 @@ struct LocalRegistryArchiveAgent {
     update_approved: bool,
 }
 
+fn install_status(version: &str, progress: DownloadProgress) -> String {
+    match progress {
+        DownloadProgress::Downloading {
+            downloaded,
+            total: Some(total),
+        } if total > 0 => {
+            let percent = (downloaded.saturating_mul(100) / total).min(100);
+            format!(
+                "Installing {version}… {} of {} ({percent}%)",
+                util::size::format_file_size(downloaded, true),
+                util::size::format_file_size(total, true),
+            )
+        }
+        DownloadProgress::Downloading { downloaded, .. } => format!(
+            "Installing {version}… {}",
+            util::size::format_file_size(downloaded, true)
+        ),
+        DownloadProgress::Extracting => {
+            format!("Installing {version}… extracting")
+        }
+    }
+}
+
 impl ExternalAgentServer for LocalRegistryArchiveAgent {
     fn version(&self) -> Option<&SharedString> {
         Some(&self.version)
@@ -1677,6 +1700,20 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
                     tx.send(Some(format!("Installing {}…", version.as_ref())))
                         .ok();
                 }
+                let on_progress = loading_status_tx.map(|tx| {
+                    let version = version.clone();
+                    let status = parking_lot::Mutex::new((tx, String::new()));
+                    Arc::new(move |progress| {
+                        let text = install_status(version.as_ref(), progress);
+                        let (tx, last_text) = &mut *status.lock();
+                        // Progress arrives for every chunk written, but the formatted text
+                        // changes far less often.
+                        if *last_text != text {
+                            tx.send(Some(text.clone())).ok();
+                            *last_text = text;
+                        }
+                    }) as DownloadProgressCallback
+                });
 
                 // Installing replaces the version directory. If another connection or
                 // Zed process installed this version at the same time, it would remove
@@ -1697,24 +1734,26 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
                     let executor = cx.background_executor();
                     match registry_archive_kind_for_url(archive_url)? {
                         RegistryArchiveKind::Archive(asset_kind) => {
-                            github_releases::download_server_binary(
+                            github_releases::download_server_binary_with_progress(
                                 executor,
                                 http_client.clone(),
                                 archive_url,
                                 sha256.as_deref(),
                                 &version_dir,
                                 asset_kind,
+                                on_progress,
                             )
                             .await?;
                         }
                         RegistryArchiveKind::RawBinary { file_name } => {
-                            github_releases::download_server_raw_binary(
+                            github_releases::download_server_raw_binary_with_progress(
                                 executor,
                                 http_client.clone(),
                                 archive_url,
                                 sha256.as_deref(),
                                 &version_dir,
                                 &file_name,
+                                on_progress,
                             )
                             .await?;
                         }
@@ -2425,6 +2464,7 @@ mod tests {
                 async move {
                     Ok(Response::builder()
                         .status(200)
+                        .header(http_client::http::header::CONTENT_LENGTH, body.len())
                         .body(AsyncBody::from(body))?)
                 }
             }
@@ -3286,10 +3326,58 @@ printf '%s' 'repaired agent' > node_modules/@scope/agent/bin/agent.js
         assert_eq!(request_count.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(
             loading_status_rx.borrow().as_deref(),
-            Some("Installing 1.0.0…")
+            Some("Installing 1.0.0… 9B of 9B (100%)")
         );
         assert_eq!(new_version_rx.borrow().as_deref(), None);
         assert!(!older_version_dir.exists());
+    }
+
+    #[test]
+    fn test_install_status_shows_download_progress() {
+        assert_eq!(
+            install_status(
+                "0.117.1",
+                DownloadProgress::Downloading {
+                    downloaded: 12_340_000,
+                    total: Some(45_000_000),
+                }
+            ),
+            "Installing 0.117.1… 12.3MB of 45.0MB (27%)"
+        );
+        assert_eq!(
+            install_status(
+                "0.117.1",
+                DownloadProgress::Downloading {
+                    downloaded: 12_340_000,
+                    total: None,
+                }
+            ),
+            "Installing 0.117.1… 12.3MB"
+        );
+        assert_eq!(
+            install_status(
+                "0.117.1",
+                DownloadProgress::Downloading {
+                    downloaded: 50_000_000,
+                    total: Some(45_000_000),
+                }
+            ),
+            "Installing 0.117.1… 50.0MB of 45.0MB (100%)"
+        );
+        assert_eq!(
+            install_status(
+                "0.117.1",
+                DownloadProgress::Downloading {
+                    downloaded: 5,
+                    total: Some(0),
+                }
+            ),
+            "Installing 0.117.1… 5B"
+        );
+        assert_eq!(
+            install_status("0.117.1", DownloadProgress::Extracting),
+            "Installing 0.117.1… extracting"
+        );
     }
 
     #[gpui::test]
