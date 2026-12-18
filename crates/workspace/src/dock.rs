@@ -98,6 +98,11 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn hide_button_setting(&self, _: &App) -> Option<HideStatusItem> {
         None
     }
+    /// Whether the dock hides the panel while the window's agent companion window is open,
+    /// because that window renders it instead. Only the agent panel is rendered there.
+    fn renders_in_companion_window() -> bool {
+        false
+    }
 }
 
 pub trait PanelHandle: Send + Sync {
@@ -130,6 +135,7 @@ pub trait PanelHandle: Send + Sync {
     fn activation_priority(&self, cx: &App) -> u32;
     fn enabled(&self, cx: &App) -> bool;
     fn hide_button_setting(&self, cx: &App) -> Option<HideStatusItem>;
+    fn renders_in_companion_window(&self) -> bool;
     fn move_to_next_position(&self, window: &mut Window, cx: &mut App) {
         let current_position = self.position(window, cx);
         let next_position = [
@@ -262,6 +268,10 @@ where
     fn hide_button_setting(&self, cx: &App) -> Option<HideStatusItem> {
         self.read(cx).hide_button_setting(cx)
     }
+
+    fn renders_in_companion_window(&self) -> bool {
+        T::renders_in_companion_window()
+    }
 }
 
 impl From<&dyn PanelHandle> for AnyView {
@@ -281,6 +291,7 @@ pub struct Dock {
     focus_handle: FocusHandle,
     restoration: DockRestoreState,
     zoom_layer_open: bool,
+    companion_window_open: bool,
     modal_layer: Entity<ModalLayer>,
     _subscriptions: [Subscription; 2],
 }
@@ -448,6 +459,7 @@ impl Dock {
                 _subscriptions: [focus_subscription, zoom_subscription],
                 restoration: DockRestoreState::Restoring { pending: None },
                 zoom_layer_open: false,
+                companion_window_open: false,
                 modal_layer,
             }
         });
@@ -476,8 +488,9 @@ impl Dock {
         .detach();
 
         cx.observe_in(&dock, window, move |workspace, dock, window, cx| {
-            if dock.read(cx).is_open()
-                && let Some(panel) = dock.read(cx).active_panel()
+            // A panel that the agent companion window renders isn't visible in this window, so
+            // its zoom doesn't apply here.
+            if let Some(panel) = dock.read(cx).visible_panel()
                 && panel.is_zoomed(window, cx)
             {
                 workspace.zoomed = Some(panel.to_any().downgrade());
@@ -720,6 +733,9 @@ impl Dock {
                 &panel,
                 window,
                 move |this, panel, event, window, cx| match event {
+                    // The companion window renders the panel, so there's nothing to zoom here.
+                    PanelEvent::ZoomIn
+                        if this.companion_window_open && T::renders_in_companion_window() => {}
                     PanelEvent::ZoomIn => {
                         this.set_panel_zoomed(&panel.to_any(), true, window, cx);
                         if !PanelHandle::panel_focus_handle(panel, cx).contains_focused(window, cx)
@@ -958,9 +974,18 @@ impl Dock {
 
     fn visible_entry(&self) -> Option<&PanelEntry> {
         if self.is_open {
-            self.active_panel_entry()
+            self.active_panel_entry().filter(|entry| {
+                !(self.companion_window_open && entry.panel.renders_in_companion_window())
+            })
         } else {
             None
+        }
+    }
+
+    pub fn set_companion_window_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.companion_window_open != open {
+            self.companion_window_open = open;
+            cx.notify();
         }
     }
 
