@@ -67,6 +67,14 @@ pub enum ServerAsset {
     RawBinary(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadProgress {
+    Downloading { downloaded: u64, total: Option<u64> },
+    Extracting,
+}
+
+pub type DownloadProgressCallback = Arc<dyn Fn(DownloadProgress) + Send + Sync>;
+
 pub fn download_server_asset(
     executor: &BackgroundExecutor,
     http_client: Arc<dyn HttpClient>,
@@ -74,6 +82,26 @@ pub fn download_server_asset(
     digest: Option<&str>,
     destination_path: &Path,
     asset: ServerAsset,
+) -> Task<Result<()>> {
+    download_server_asset_with_progress(
+        executor,
+        http_client,
+        url,
+        digest,
+        destination_path,
+        asset,
+        None,
+    )
+}
+
+pub fn download_server_asset_with_progress(
+    executor: &BackgroundExecutor,
+    http_client: Arc<dyn HttpClient>,
+    url: &str,
+    digest: Option<&str>,
+    destination_path: &Path,
+    asset: ServerAsset,
+    on_progress: Option<DownloadProgressCallback>,
 ) -> Task<Result<()>> {
     let url = url.to_owned();
     let digest = digest.map(ToOwned::to_owned);
@@ -85,6 +113,7 @@ pub fn download_server_asset(
             digest.as_deref(),
             &destination_path,
             asset,
+            on_progress.as_deref(),
         )
         .await
     })
@@ -96,6 +125,7 @@ async fn download_to_directory(
     digest: Option<&str>,
     destination_path: &Path,
     asset: ServerAsset,
+    on_progress: Option<&(dyn Fn(DownloadProgress) + Send + Sync)>,
 ) -> Result<()> {
     log::info!("downloading {url} into {destination_path:?}");
     let mut response = http_client
@@ -107,6 +137,16 @@ async fn download_to_directory(
         "downloading {url} failed with status {status}",
         status = response.status()
     );
+    let total = response
+        .headers()
+        .get(http_client::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    let progress = on_progress.map(|on_progress| ProgressReporter {
+        on_progress,
+        downloaded: 0,
+        total,
+    });
 
     let destination_parent = destination_path
         .parent()
@@ -126,6 +166,7 @@ async fn download_to_directory(
                 staging_directory.path(),
                 &staged_path,
                 asset_kind,
+                progress,
             )
             .await?
         }
@@ -137,7 +178,8 @@ async fn download_to_directory(
             let mut binary_file = async_fs::File::create(&binary_path)
                 .await
                 .with_context(|| format!("creating a file {binary_path:?} for {url}"))?;
-            download_to_writer(response.body_mut(), &mut binary_file, digest, url).await?;
+            download_to_writer(response.body_mut(), &mut binary_file, digest, url, progress)
+                .await?;
             util::fs::make_file_executable(&binary_path)
                 .await
                 .with_context(|| format!("marking {binary_path:?} as executable"))?;
@@ -165,13 +207,18 @@ async fn download_and_extract(
     staging_directory: &Path,
     staged_path: &Path,
     asset_kind: AssetKind,
+    progress: Option<ProgressReporter<'_>>,
 ) -> Result<()> {
+    let on_progress = progress.as_ref().map(|progress| progress.on_progress);
     // Buffer on the destination's volume rather than a possibly RAM-backed system temp dir.
     let mut asset_file =
         async_fs::File::from(tempfile::tempfile_in(staging_directory).with_context(|| {
             format!("creating a temporary file for {url} in {staging_directory:?}")
         })?);
-    download_to_writer(body, &mut asset_file, digest, url).await?;
+    download_to_writer(body, &mut asset_file, digest, url, progress).await?;
+    if let Some(on_progress) = on_progress {
+        on_progress(DownloadProgress::Extracting);
+    }
     asset_file
         .seek(std::io::SeekFrom::Start(0))
         .await
@@ -192,10 +239,15 @@ async fn download_to_writer(
     writer: &mut (impl AsyncWrite + Unpin),
     digest: Option<&str>,
     url: &str,
+    progress: Option<ProgressReporter<'_>>,
 ) -> Result<()> {
+    if let Some(progress) = &progress {
+        progress.report();
+    }
     let mut writer = HashingWriter {
         writer,
         hasher: Sha256::new(),
+        progress,
     };
     futures::io::copy(&mut BufReader::new(body), &mut writer)
         .await
@@ -289,12 +341,28 @@ async fn extract_gz(
     Ok(())
 }
 
-struct HashingWriter<W: AsyncWrite + Unpin> {
-    writer: W,
-    hasher: Sha256,
+struct ProgressReporter<'a> {
+    on_progress: &'a (dyn Fn(DownloadProgress) + Send + Sync),
+    downloaded: u64,
+    total: Option<u64>,
 }
 
-impl<W: AsyncWrite + Unpin> AsyncWrite for HashingWriter<W> {
+impl ProgressReporter<'_> {
+    fn report(&self) {
+        (self.on_progress)(DownloadProgress::Downloading {
+            downloaded: self.downloaded,
+            total: self.total,
+        });
+    }
+}
+
+struct HashingWriter<'a, W: AsyncWrite + Unpin> {
+    writer: W,
+    hasher: Sha256,
+    progress: Option<ProgressReporter<'a>>,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for HashingWriter<'_, W> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -303,6 +371,10 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for HashingWriter<W> {
         match Pin::new(&mut self.writer).poll_write(cx, buf) {
             Poll::Ready(Ok(n)) => {
                 self.hasher.update(&buf[..n]);
+                if let Some(progress) = &mut self.progress {
+                    progress.downloaded += n as u64;
+                    progress.report();
+                }
                 Poll::Ready(Ok(n))
             }
             other => other,
@@ -345,6 +417,7 @@ mod tests {
             Box::pin(async move {
                 Ok(Response::builder()
                     .status(status)
+                    .header(http_client::http::header::CONTENT_LENGTH, body.len())
                     .body(AsyncBody::from(body))
                     .unwrap())
             })
@@ -357,6 +430,21 @@ mod tests {
         fn proxy(&self) -> Option<&Url> {
             None
         }
+    }
+
+    /// A zip archive with one file, `agent`, containing "hello".
+    fn hello_zip_archive() -> Vec<u8> {
+        vec![
+            0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x00,
+            0x86, 0xa6, 0x10, 0x36, 0x05, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x05, 0x00,
+            0x00, 0x00, 0x61, 0x67, 0x65, 0x6e, 0x74, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x50, 0x4b,
+            0x01, 0x02, 0x14, 0x03, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x00,
+            0x86, 0xa6, 0x10, 0x36, 0x05, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x05, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x61, 0x67, 0x65, 0x6e, 0x74, 0x50, 0x4b, 0x05, 0x06, 0x00, 0x00, 0x00,
+            0x00, 0x01, 0x00, 0x01, 0x00, 0x33, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00,
+            0x00,
+        ]
     }
 
     #[gpui::test]
@@ -462,17 +550,7 @@ mod tests {
         executor: BackgroundExecutor,
     ) {
         executor.allow_parking();
-        let archive = vec![
-            0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x00,
-            0x86, 0xa6, 0x10, 0x36, 0x05, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x05, 0x00,
-            0x00, 0x00, 0x61, 0x67, 0x65, 0x6e, 0x74, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x50, 0x4b,
-            0x01, 0x02, 0x14, 0x03, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x00,
-            0x86, 0xa6, 0x10, 0x36, 0x05, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x05, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x01, 0x00, 0x00,
-            0x00, 0x00, 0x61, 0x67, 0x65, 0x6e, 0x74, 0x50, 0x4b, 0x05, 0x06, 0x00, 0x00, 0x00,
-            0x00, 0x01, 0x00, 0x01, 0x00, 0x33, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00,
-            0x00,
-        ];
+        let archive = hello_zip_archive();
         let expected_sha_256 = format!("{:X}", Sha256::digest(&archive));
         let client = StaticResponseClient {
             status: 200,
@@ -496,6 +574,157 @@ mod tests {
             std::fs::read(destination_path.join("agent")).unwrap(),
             b"hello"
         );
+    }
+
+    /// Responds without a Content-Length header, like a chunked response.
+    struct UnknownLengthResponseClient {
+        body: Vec<u8>,
+    }
+
+    impl HttpClient for UnknownLengthResponseClient {
+        fn send(
+            &self,
+            _req: http_client::Request<AsyncBody>,
+        ) -> BoxFuture<'static, anyhow::Result<Response<AsyncBody>>> {
+            let body = self.body.clone();
+            Box::pin(async move {
+                Ok(Response::builder()
+                    .status(200)
+                    .body(AsyncBody::from(body))
+                    .unwrap())
+            })
+        }
+
+        fn user_agent(&self) -> Option<&HeaderValue> {
+            None
+        }
+
+        fn proxy(&self) -> Option<&Url> {
+            None
+        }
+    }
+
+    #[gpui::test]
+    async fn reports_unknown_total_without_content_length(executor: BackgroundExecutor) {
+        executor.allow_parking();
+        let contents = b"binary".to_vec();
+        let contents_len = contents.len() as u64;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        download_server_asset_with_progress(
+            &executor,
+            Arc::new(UnknownLengthResponseClient { body: contents }),
+            "https://example.com/agent-binary",
+            None,
+            &temp_dir.path().join("v_1"),
+            ServerAsset::RawBinary("agent-binary".into()),
+            Some(Arc::new({
+                let reports = reports.clone();
+                move |progress| reports.lock().unwrap().push(progress)
+            })),
+        )
+        .await
+        .unwrap();
+
+        let reports = reports.lock().unwrap();
+        assert!(
+            reports.iter().all(|progress| matches!(
+                progress,
+                DownloadProgress::Downloading { total: None, .. }
+            ))
+        );
+        assert_eq!(
+            reports.last(),
+            Some(&DownloadProgress::Downloading {
+                downloaded: contents_len,
+                total: None,
+            })
+        );
+    }
+
+    #[gpui::test]
+    async fn does_not_report_progress_on_failed_download(executor: BackgroundExecutor) {
+        executor.allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let result = download_server_asset_with_progress(
+            &executor,
+            Arc::new(StaticResponseClient {
+                status: 404,
+                body: b"not found".to_vec(),
+            }),
+            "https://example.com/agent.zip",
+            None,
+            &temp_dir.path().join("v_1"),
+            ServerAsset::Archive(AssetKind::Zip),
+            Some(Arc::new({
+                let reports = reports.clone();
+                move |progress| reports.lock().unwrap().push(progress)
+            })),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(reports.lock().unwrap().is_empty());
+    }
+
+    #[gpui::test]
+    async fn reports_download_progress_then_extraction(executor: BackgroundExecutor) {
+        executor.allow_parking();
+        let archive = hello_zip_archive();
+        let archive_len = archive.len() as u64;
+        let client = StaticResponseClient {
+            status: 200,
+            body: archive,
+        };
+        let temp_dir = tempfile::tempdir().unwrap();
+        let destination_path = temp_dir.path().join("v_1");
+        let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        download_server_asset_with_progress(
+            &executor,
+            Arc::new(client),
+            "https://example.com/agent.zip",
+            None,
+            &destination_path,
+            ServerAsset::Archive(AssetKind::Zip),
+            Some(Arc::new({
+                let reports = reports.clone();
+                move |progress| reports.lock().unwrap().push(progress)
+            })),
+        )
+        .await
+        .unwrap();
+
+        let reports = reports.lock().unwrap();
+        assert_eq!(
+            reports.first(),
+            Some(&DownloadProgress::Downloading {
+                downloaded: 0,
+                total: Some(archive_len),
+            })
+        );
+        assert_eq!(
+            reports[reports.len() - 2],
+            DownloadProgress::Downloading {
+                downloaded: archive_len,
+                total: Some(archive_len),
+            }
+        );
+        assert_eq!(reports.last(), Some(&DownloadProgress::Extracting));
+        let downloaded = reports.iter().filter_map(|progress| match *progress {
+            DownloadProgress::Downloading { downloaded, .. } => Some(downloaded),
+            DownloadProgress::Extracting => None,
+        });
+        assert!(
+            downloaded
+                .clone()
+                .zip(downloaded.skip(1))
+                .all(|(previous, next)| previous <= next)
+        );
+        assert!(destination_path.join("agent").is_file());
     }
 
     #[cfg(unix)]
