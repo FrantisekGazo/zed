@@ -20648,6 +20648,42 @@ async fn test_unread_threads_are_persisted(cx: &mut TestAppContext) {
     });
 }
 
+#[test]
+fn test_finished_subagents_label_counts_failures() {
+    let subagent = |id: &str, status: AgentThreadStatus| SubagentSummary {
+        session_id: acp::SessionId::new(id),
+        title: id.to_string().into(),
+        status,
+    };
+    assert_eq!(Sidebar::finished_subagents_label(&[]), None);
+    assert_eq!(
+        Sidebar::finished_subagents_label(&[
+            subagent("running", AgentThreadStatus::Running),
+            subagent("waiting", AgentThreadStatus::WaitingForConfirmation),
+        ]),
+        None
+    );
+    assert_eq!(
+        Sidebar::finished_subagents_label(&[
+            subagent("failed", AgentThreadStatus::Error),
+            subagent("also-failed", AgentThreadStatus::Error),
+        ])
+        .as_deref(),
+        Some("2 finished (2 failed)")
+    );
+    assert_eq!(
+        Sidebar::finished_subagents_label(&[
+            subagent("running", AgentThreadStatus::Running),
+            subagent("waiting", AgentThreadStatus::WaitingForConfirmation),
+            subagent("done", AgentThreadStatus::Completed),
+            subagent("failed", AgentThreadStatus::Error),
+            subagent("also-done", AgentThreadStatus::Completed),
+        ])
+        .as_deref(),
+        Some("3 finished (1 failed)")
+    );
+}
+
 #[gpui::test]
 async fn test_thread_lists_its_subagents(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
@@ -20681,7 +20717,7 @@ async fn test_thread_lists_its_subagents(cx: &mut TestAppContext) {
                                 .iter()
                                 .map(|subagent| (subagent.session_id.clone(), subagent.status))
                                 .collect::<Vec<_>>(),
-                            sidebar.subagent_row_count(thread),
+                            sidebar.subagent_row_counts(thread),
                         ))
                     }
                     _ => None,
@@ -20689,9 +20725,9 @@ async fn test_thread_lists_its_subagents(cx: &mut TestAppContext) {
                 .expect("Expected parent thread entry in sidebar")
         })
     };
-    let (parent_thread_id, subagents, row_count) = parent_subagents(cx);
+    let (parent_thread_id, subagents, row_counts) = parent_subagents(cx);
     assert!(subagents.is_empty());
-    assert_eq!(row_count, 0);
+    assert_eq!(row_counts, (0, 0));
 
     let subagent_session_id = acp::SessionId::new("subagent-session");
     let parent_thread = cx.update(|_, cx| panel.read(cx).active_agent_thread(cx).unwrap());
@@ -20713,15 +20749,16 @@ async fn test_thread_lists_its_subagents(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
 
-    let (_, subagents, row_count) = parent_subagents(cx);
+    let (_, subagents, row_counts) = parent_subagents(cx);
     assert_eq!(
         subagents,
         vec![(subagent_session_id.clone(), AgentThreadStatus::Completed)],
         "spawning a subagent should rebuild the sidebar"
     );
     assert_eq!(
-        row_count, 1,
-        "subagents start collapsed behind a summary row"
+        row_counts,
+        (0, 1),
+        "finished subagents start collapsed behind a single row"
     );
 
     let subagent_thread = panel.read_with(cx, |panel, cx| {
@@ -20763,26 +20800,133 @@ async fn test_thread_lists_its_subagents(cx: &mut TestAppContext) {
         )],
         "a subagent's permission request should rebuild the sidebar"
     );
-    sidebar.read_with(cx, |sidebar, _cx| {
-        let summaries = sidebar
-            .contents
-            .entries
-            .iter()
-            .find_map(|entry| match entry {
-                ListEntry::Thread(thread) if thread.metadata.thread_id == parent_thread_id => {
-                    Some(Sidebar::subagents_summary_label(&thread.subagents))
-                }
-                _ => None,
-            });
-        assert_eq!(summaries.as_deref(), Some("1 subagent · 1 waiting"));
-    });
+    let finished_label = |cx: &mut VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, _cx| {
+            sidebar
+                .contents
+                .entries
+                .iter()
+                .find_map(|entry| match entry {
+                    ListEntry::Thread(thread) if thread.metadata.thread_id == parent_thread_id => {
+                        Some(Sidebar::finished_subagents_label(&thread.subagents))
+                    }
+                    _ => None,
+                })
+                .expect("Expected parent thread entry in sidebar")
+        })
+    };
+    let (_, _, row_counts) = parent_subagents(cx);
+    assert_eq!(
+        row_counts,
+        (1, 0),
+        "an in-progress subagent is listed directly"
+    );
+    assert_eq!(finished_label(cx), None);
 
     sidebar.update(cx, |sidebar, cx| {
         sidebar.expanded_subagent_threads.insert(parent_thread_id);
         sidebar.update_entries(cx);
     });
-    let (_, _, row_count) = parent_subagents(cx);
-    assert_eq!(row_count, 2, "expanding lists one row per subagent");
+    let (_, _, row_counts) = parent_subagents(cx);
+    assert_eq!(
+        row_counts,
+        (1, 0),
+        "expanding with nothing finished adds no toggle row"
+    );
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.expanded_subagent_threads.remove(&parent_thread_id);
+        sidebar.update_entries(cx);
+    });
+
+    subagent_thread.update(cx, |thread, cx| {
+        thread.authorize_tool_call(
+            acp_v2::ToolCallId::new("subagent-tool-call"),
+            acp_thread::SelectedPermissionOutcome::new(
+                acp_v2::PermissionOptionId::new("allow-subagent"),
+                acp_v2::PermissionOptionKind::AllowOnce,
+            ),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let (_, _, row_counts) = parent_subagents(cx);
+    assert_eq!(
+        row_counts,
+        (0, 1),
+        "once its permission is granted, an idle subagent's row turns into the finished row"
+    );
+
+    request_test_tool_authorization(&subagent_thread, "second-tool-call", "allow-again", cx);
+    cx.run_until_parked();
+    let (_, _, row_counts) = parent_subagents(cx);
+    assert_eq!(row_counts, (1, 0));
+
+    let finished_session_id = acp::SessionId::new("finished-subagent-session");
+    let finished_subagent = cx
+        .update(|_, cx| {
+            let parent = parent_thread.read(cx);
+            parent.connection().clone().load_session(
+                finished_session_id.clone(),
+                parent.project().clone(),
+                PathList::default(),
+                None,
+                cx,
+            )
+        })
+        .await
+        .expect("finished subagent session");
+    parent_thread.update(cx, |thread: &mut AcpThread, cx| {
+        thread.register_subagent(finished_subagent, cx);
+    });
+    cx.run_until_parked();
+    let (_, _, row_counts) = parent_subagents(cx);
+    assert_eq!(
+        row_counts,
+        (1, 1),
+        "the in-progress subagent stays listed above the collapsed finished row"
+    );
+    assert_eq!(finished_label(cx).as_deref(), Some("1 finished"));
+
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.expanded_subagent_threads.insert(parent_thread_id);
+        sidebar.update_entries(cx);
+    });
+    let (_, _, row_counts) = parent_subagents(cx);
+    assert_eq!(
+        row_counts,
+        (1, 2),
+        "expanding lists the finished subagents too"
+    );
+
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.expanded_subagent_threads.remove(&parent_thread_id);
+        sidebar.update_entries(cx);
+    });
+    let (_, _, row_counts) = parent_subagents(cx);
+    assert_eq!(
+        row_counts,
+        (1, 1),
+        "collapsing hides the finished subagents again"
+    );
+
+    subagent_thread.update(cx, |thread, cx| {
+        thread.authorize_tool_call(
+            acp_v2::ToolCallId::new("second-tool-call"),
+            acp_thread::SelectedPermissionOutcome::new(
+                acp_v2::PermissionOptionId::new("allow-again"),
+                acp_v2::PermissionOptionKind::AllowOnce,
+            ),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let (_, _, row_counts) = parent_subagents(cx);
+    assert_eq!(
+        row_counts,
+        (0, 1),
+        "once its permission is granted, an idle subagent moves behind the finished row"
+    );
+    assert_eq!(finished_label(cx).as_deref(), Some("2 finished"));
 
     let (metadata, workspace) = sidebar.read_with(cx, |sidebar, _cx| {
         sidebar

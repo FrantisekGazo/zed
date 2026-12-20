@@ -553,8 +553,10 @@ enum EntryShape {
     },
     Thread {
         thread_id: ThreadId,
-        // Subagent rows render inside the thread's list item.
-        subagent_rows: usize,
+        // Subagent rows render inside the thread's list item. In-progress
+        // and finished rows are counted apart because they differ in height.
+        in_progress_subagent_rows: usize,
+        finished_subagent_rows: usize,
     },
     Terminal(TerminalId),
 }
@@ -986,7 +988,7 @@ pub struct Sidebar {
     /// A thread marked unread while it was the active thread. Being active
     /// doesn't clear its unread state until something else is activated.
     unread_while_active: Option<agent_ui::ThreadId>,
-    /// Threads whose subagent rows are expanded.
+    /// Threads whose finished subagent rows are expanded.
     expanded_subagent_threads: HashSet<agent_ui::ThreadId>,
     /// Keyed by the entity of each open conversation's root thread and of
     /// its subagents, whose changes the subagent rows reflect.
@@ -2667,10 +2669,15 @@ impl Sidebar {
                 key: key.clone(),
                 folder_paths: folder_paths.clone(),
             },
-            ListEntry::Thread(thread) => EntryShape::Thread {
-                thread_id: thread.metadata.thread_id,
-                subagent_rows: self.subagent_row_count(thread),
-            },
+            ListEntry::Thread(thread) => {
+                let (in_progress_subagent_rows, finished_subagent_rows) =
+                    self.subagent_row_counts(thread);
+                EntryShape::Thread {
+                    thread_id: thread.metadata.thread_id,
+                    in_progress_subagent_rows,
+                    finished_subagent_rows,
+                }
+            }
             ListEntry::Terminal(terminal) => EntryShape::Terminal(terminal.metadata.terminal_id),
         })
     }
@@ -7622,39 +7629,52 @@ impl Sidebar {
             .into_any_element()
     }
 
-    fn subagent_row_count(&self, thread: &ThreadEntry) -> usize {
-        if thread.subagents.is_empty() {
+    fn is_subagent_in_progress(subagent: &SubagentSummary) -> bool {
+        matches!(
+            subagent.status,
+            AgentThreadStatus::Running | AgentThreadStatus::WaitingForConfirmation
+        )
+    }
+
+    /// The in-progress subagent rows, and the finished section's rows
+    /// including its toggle.
+    fn subagent_row_counts(&self, thread: &ThreadEntry) -> (usize, usize) {
+        let in_progress = thread
+            .subagents
+            .iter()
+            .filter(|subagent| Self::is_subagent_in_progress(subagent))
+            .count();
+        let finished = thread.subagents.len() - in_progress;
+        let finished_rows = if finished == 0 {
             0
         } else if self
             .expanded_subagent_threads
             .contains(&thread.metadata.thread_id)
         {
-            1 + thread.subagents.len()
+            1 + finished
         } else {
             1
-        }
+        };
+        (in_progress, finished_rows)
     }
 
-    fn subagents_summary_label(subagents: &[SubagentSummary]) -> SharedString {
-        let mut parts = vec![if subagents.len() == 1 {
-            "1 subagent".to_string()
-        } else {
-            format!("{} subagents", subagents.len())
-        }];
-        for (status, label) in [
-            (AgentThreadStatus::Running, "running"),
-            (AgentThreadStatus::WaitingForConfirmation, "waiting"),
-            (AgentThreadStatus::Error, "failed"),
-        ] {
-            let count = subagents
-                .iter()
-                .filter(|subagent| subagent.status == status)
-                .count();
-            if count > 0 {
-                parts.push(format!("{count} {label}"));
-            }
+    fn finished_subagents_label(subagents: &[SubagentSummary]) -> Option<SharedString> {
+        let finished = subagents
+            .iter()
+            .filter(|subagent| !Self::is_subagent_in_progress(subagent))
+            .count();
+        if finished == 0 {
+            return None;
         }
-        parts.join(" · ").into()
+        let failed = subagents
+            .iter()
+            .filter(|subagent| subagent.status == AgentThreadStatus::Error)
+            .count();
+        Some(if failed > 0 {
+            format!("{finished} finished ({failed} failed)").into()
+        } else {
+            format!("{finished} finished").into()
+        })
     }
 
     fn render_thread_subagents(
@@ -7671,75 +7691,85 @@ impl Sidebar {
         let colors = cx.theme().colors();
         let hover_bg = colors.element_hover;
         let base_bg = colors.panel_background;
-
-        let toggle = h_flex()
-            .id(SharedString::from(format!("subagents-toggle-{ix}")))
-            .w_full()
-            .pl_6()
-            .pr_2()
-            .gap_1()
-            .cursor_pointer()
-            .hover(move |style| style.bg(hover_bg))
-            .child(
-                Icon::new(if is_expanded {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                })
-                .size(IconSize::XSmall)
-                .color(Color::Muted),
-            )
-            .child(
-                Label::new(Self::subagents_summary_label(&thread.subagents))
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted),
-            )
-            .on_click(cx.listener(move |this, _, _window, cx| {
-                if !this.expanded_subagent_threads.remove(&thread_id) {
-                    this.expanded_subagent_threads.insert(thread_id);
-                }
-                this.update_entries(cx);
-            }));
-
         let open_workspace = match &thread.workspace {
             ThreadEntryWorkspace::Open(workspace) => Some(workspace.clone()),
             ThreadEntryWorkspace::Closed { .. } => None,
         };
-        let mut rows = Vec::new();
-        if is_expanded {
-            for (subagent_ix, subagent) in thread.subagents.iter().enumerate() {
-                let item = ThreadItem::new(
-                    SharedString::from(format!("subagent-{ix}-{subagent_ix}")),
-                    subagent.title.clone(),
-                )
-                .base_bg(base_bg)
-                .icon(thread.icon)
-                .when_some(thread.icon_from_external_svg.clone(), |this, svg| {
-                    this.custom_icon_from_external_svg(svg)
-                })
-                .status(subagent.status)
-                .when_some(open_workspace.clone(), |this, workspace| {
-                    let metadata = thread.metadata.clone();
-                    let session_id = subagent.session_id.clone();
-                    this.on_click(cx.listener(move |this, _, window, cx| {
-                        this.activate_subagent(
-                            metadata.clone(),
-                            &workspace,
-                            session_id.clone(),
-                            window,
-                            cx,
-                        );
-                    }))
-                });
-                rows.push(div().pl_4().child(item));
+
+        let render_row = |subagent_ix: usize, subagent: &SubagentSummary| {
+            let item = ThreadItem::new(
+                SharedString::from(format!("subagent-{ix}-{subagent_ix}")),
+                subagent.title.clone(),
+            )
+            .base_bg(base_bg)
+            .icon(thread.icon)
+            .when_some(thread.icon_from_external_svg.clone(), |this, svg| {
+                this.custom_icon_from_external_svg(svg)
+            })
+            .status(subagent.status)
+            .when_some(open_workspace.clone(), |this, workspace| {
+                let metadata = thread.metadata.clone();
+                let session_id = subagent.session_id.clone();
+                this.on_click(cx.listener(move |this, _, window, cx| {
+                    this.activate_subagent(
+                        metadata.clone(),
+                        &workspace,
+                        session_id.clone(),
+                        window,
+                        cx,
+                    );
+                }))
+            });
+            div().pl_4().child(item)
+        };
+
+        let mut in_progress_rows = Vec::new();
+        let mut finished_rows = Vec::new();
+        for (subagent_ix, subagent) in thread.subagents.iter().enumerate() {
+            if Self::is_subagent_in_progress(subagent) {
+                in_progress_rows.push(render_row(subagent_ix, subagent));
+            } else if is_expanded {
+                finished_rows.push(render_row(subagent_ix, subagent));
             }
         }
+
+        let finished_toggle = Self::finished_subagents_label(&thread.subagents).map(|label| {
+            h_flex()
+                .id(SharedString::from(format!("subagents-toggle-{ix}")))
+                .w_full()
+                .pl_6()
+                .pr_2()
+                .gap_1()
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover_bg))
+                .child(
+                    Icon::new(if is_expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+                )
+                .child(
+                    Label::new(label)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    if !this.expanded_subagent_threads.remove(&thread_id) {
+                        this.expanded_subagent_threads.insert(thread_id);
+                    }
+                    this.update_entries(cx);
+                }))
+        });
 
         Some(
             v_flex()
                 .w_full()
-                .child(toggle)
-                .children(rows)
+                .children(in_progress_rows)
+                .children(finished_toggle)
+                .children(finished_rows)
                 .into_any_element(),
         )
     }
