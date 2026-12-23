@@ -689,18 +689,31 @@ impl AgentServerStore {
     /// Lets new connections of a registry agent in this project install the registry's
     /// version instead of starting an older installed one. Not persisted.
     pub fn approve_agent_update(&mut self, agent_id: &AgentId) {
-        self.approved_agent_updates.insert(agent_id.clone());
+        self.set_agent_update_approved(agent_id, true);
+    }
+
+    /// Takes back [`Self::approve_agent_update`], so new connections start the older
+    /// installed version again.
+    pub fn revoke_agent_update(&mut self, agent_id: &AgentId) {
+        self.set_agent_update_approved(agent_id, false);
+    }
+
+    fn set_agent_update_approved(&mut self, agent_id: &AgentId, approved: bool) {
+        if approved {
+            self.approved_agent_updates.insert(agent_id.clone());
+        } else {
+            self.approved_agent_updates.remove(agent_id);
+        }
         if let Some(agent) = self.external_agents.get_mut(agent_id).and_then(|entry| {
             entry
                 .server
                 .as_any_mut()
                 .downcast_mut::<LocalRegistryArchiveAgent>()
         }) {
-            agent.update_approved = true;
+            agent.update_approved = approved;
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn is_agent_update_approved(&self, agent_id: &AgentId) -> bool {
         self.approved_agent_updates.contains(agent_id)
     }
@@ -2745,6 +2758,34 @@ printf '%s' 'repaired agent' > node_modules/@scope/agent/bin/agent.js
 
         assert_eq!(update_approved(&store, "agent-a", cx), Some(true));
         assert_eq!(update_approved(&store, "agent-b", cx), Some(false));
+    }
+
+    #[gpui::test]
+    fn test_revoke_agent_update(cx: &mut TestAppContext) {
+        init_test_settings(cx);
+        init_registry(cx, vec![make_binary_agent("agent-a", "1.0.0")]);
+        set_registry_settings(cx, &["agent-a"]);
+        let store = create_agent_server_store(cx);
+        let agent_id = AgentId::new("agent-a");
+
+        store.update(cx, |store, _| store.approve_agent_update(&agent_id));
+        assert!(store.read_with(cx, |store, _| store.is_agent_update_approved(&agent_id)));
+        store.update(cx, |store, _| store.revoke_agent_update(&agent_id));
+
+        store.read_with(cx, |store, _| {
+            assert!(!store.is_agent_update_approved(&agent_id));
+            let agent = store
+                .external_agents
+                .get(&agent_id)
+                .and_then(|entry| {
+                    entry
+                        .server
+                        .as_any()
+                        .downcast_ref::<LocalRegistryArchiveAgent>()
+                })
+                .expect("registry agent is registered");
+            assert!(!agent.update_approved);
+        });
     }
 
     #[gpui::test]

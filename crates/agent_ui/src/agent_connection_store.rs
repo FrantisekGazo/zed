@@ -5,7 +5,7 @@ use agent_servers::{AcpConnection, AcpDebugMessage, AcpV2Connection};
 use agent_servers::{AgentServer, AgentServerDelegate};
 use anyhow::Result;
 use collections::HashMap;
-use futures::{FutureExt, future::Shared};
+use futures::{FutureExt, channel::oneshot, future::Shared};
 use gpui::{App, AppContext, Context, Entity, EventEmitter, SharedString, Subscription, Task};
 
 use project::{AgentServerStore, AgentServersUpdated, Project};
@@ -16,6 +16,7 @@ use crate::Agent;
 pub enum AgentConnectionEntry {
     Connecting {
         connect_task: Shared<Task<Result<AgentConnectedState, LoadError>>>,
+        cancel: Option<oneshot::Sender<()>>,
     },
     Connected(AgentConnectedState),
     Error {
@@ -38,7 +39,7 @@ pub enum AgentConnectionStatus {
 impl AgentConnectionEntry {
     pub fn wait_for_connection(&self) -> Shared<Task<Result<AgentConnectedState, LoadError>>> {
         match self {
-            AgentConnectionEntry::Connecting { connect_task } => connect_task.clone(),
+            AgentConnectionEntry::Connecting { connect_task, .. } => connect_task.clone(),
             AgentConnectionEntry::Connected(state) => Task::ready(Ok(state.clone())).shared(),
             AgentConnectionEntry::Error { error } => Task::ready(Err(error.clone())).shared(),
         }
@@ -56,6 +57,9 @@ impl AgentConnectionEntry {
 pub enum AgentConnectionEntryEvent {
     NewVersionAvailable(SharedString),
     LoadingStatusChanged(Option<SharedString>),
+    /// The connection was cancelled while connecting and is no longer in the store, so
+    /// requesting it again starts a new one.
+    ConnectionCancelled,
 }
 
 impl EventEmitter<AgentConnectionEntryEvent> for AgentConnectionEntry {}
@@ -190,6 +194,32 @@ impl AgentConnectionStore {
         self.request_connection(key, server, cx)
     }
 
+    /// Stops a connection that is still connecting, e.g. while it downloads the agent. Its
+    /// waiters fail, and subscribers get [`AgentConnectionEntryEvent::ConnectionCancelled`].
+    pub fn cancel_connection(&mut self, key: &Agent, cx: &mut Context<Self>) {
+        let Some(entry) = self.entries.get(key).cloned() else {
+            return;
+        };
+        let cancel = entry.update(cx, |entry, _| match entry {
+            AgentConnectionEntry::Connecting { cancel, .. } => cancel.take(),
+            AgentConnectionEntry::Connected(_) | AgentConnectionEntry::Error { .. } => None,
+        });
+        let Some(cancel) = cancel else {
+            return;
+        };
+
+        // Removed first, so whoever reconnects on the event gets a new connection.
+        self.entries.remove(key);
+        entry.update(cx, |_entry, cx| {
+            cx.emit(AgentConnectionEntryEvent::ConnectionCancelled);
+        });
+        // Nothing else holds the entry now, and a dropped entity's events are discarded,
+        // so it's kept until after the event is delivered.
+        cx.defer(move |_| drop(entry));
+        cancel.send(()).ok();
+        cx.notify();
+    }
+
     pub fn request_connection(
         &mut self,
         key: Agent,
@@ -200,12 +230,13 @@ impl AgentConnectionStore {
             return entry.clone();
         }
 
-        let (mut new_version_rx, mut loading_status_rx, connect_task) =
+        let (mut new_version_rx, mut loading_status_rx, cancel, connect_task) =
             self.start_connection(server, cx);
         let connect_task = connect_task.shared();
 
         let entry = cx.new(|_cx| AgentConnectionEntry::Connecting {
             connect_task: connect_task.clone(),
+            cancel: Some(cancel),
         });
 
         self.entries.insert(key.clone(), entry.clone());
@@ -357,10 +388,12 @@ impl AgentConnectionStore {
     ) -> (
         Receiver<Option<String>>,
         Receiver<Option<String>>,
+        oneshot::Sender<()>,
         Task<Result<AgentConnectedState, LoadError>>,
     ) {
         let (new_version_tx, new_version_rx) = watch::channel::<Option<String>>(None);
         let (loading_status_tx, loading_status_rx) = watch::channel::<Option<String>>(None);
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
 
         let agent_server_store = self.project.read(cx).agent_server_store().clone();
         let delegate = AgentServerDelegate::new(
@@ -377,11 +410,22 @@ impl AgentConnectionStore {
             let Some((connect_task, mut shutdown)) = connect_task else {
                 return Err(owner_released());
             };
-            let stopped = shutdown.changed();
-            futures::pin_mut!(stopped);
+            let owner_stopped = shutdown.changed().map(|_| owner_released());
+            let cancelled = async move {
+                match cancel_rx.await {
+                    Ok(()) => LoadError::Other("Agent connection was cancelled".into()),
+                    // The sender is dropped without sending when the entry stops connecting or
+                    // is dropped, which must not stop a connection that others may still wait on.
+                    Err(_) => futures::future::pending().await,
+                }
+            };
+            futures::pin_mut!(owner_stopped, cancelled);
+            let stopped = futures::future::select(owner_stopped, cancelled)
+                .map(|either| either.factor_first().0);
+            // Dropping `connect_task` stops the agent's startup, including its download.
             let result = match futures::future::select(connect_task, stopped).await {
                 futures::future::Either::Left((result, _)) => result,
-                futures::future::Either::Right(_) => return Err(owner_released()),
+                futures::future::Either::Right((error, _)) => return Err(error),
             };
             let connection = result.map_err(|error| match error.downcast::<LoadError>() {
                 Ok(error) => error,
@@ -404,7 +448,7 @@ impl AgentConnectionStore {
             }
             Ok(AgentConnectedState { connection })
         });
-        (new_version_rx, loading_status_rx, connect_task)
+        (new_version_rx, loading_status_rx, cancel_tx, connect_task)
     }
 }
 
@@ -417,6 +461,7 @@ mod tests {
     use gpui::TestAppContext;
     use std::{
         any::Any,
+        cell::Cell,
         path::Path,
         sync::{
             Arc,
@@ -581,6 +626,101 @@ mod tests {
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
             self
         }
+    }
+
+    #[gpui::test]
+    async fn test_cancel_connection_stops_pending_startup(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", serde_json::json!({})).await;
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        let store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
+        let started = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let entry = store.update(cx, |store, cx| {
+            store.request_connection(
+                Agent::Stub,
+                Rc::new(PendingAgentServer {
+                    started: started.clone(),
+                    dropped: dropped.clone(),
+                }),
+                cx,
+            )
+        });
+        let cancelled = Rc::new(Cell::new(false));
+        let _subscription = cx.update(|cx| {
+            let cancelled = cancelled.clone();
+            cx.subscribe(&entry, move |_, event, _| {
+                if let AgentConnectionEntryEvent::ConnectionCancelled = event {
+                    cancelled.set(true);
+                }
+            })
+        });
+        let pending = entry.read_with(cx, |entry, _| entry.wait_for_connection());
+        cx.run_until_parked();
+        assert!(started.load(Ordering::SeqCst));
+
+        store.update(cx, |store, cx| store.cancel_connection(&Agent::Stub, cx));
+        assert!(cancelled.get());
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.entry(&Agent::Stub), None);
+        });
+        assert!(matches!(
+            pending.await,
+            Err(LoadError::Other(message)) if message.contains("cancelled")
+        ));
+        cx.run_until_parked();
+        assert!(dropped.load(Ordering::SeqCst));
+
+        // A connection that already connected is left alone.
+        let entry = store.update(cx, |store, cx| {
+            store.request_connection(
+                Agent::Stub,
+                Rc::new(StubAgentServer::new(StubAgentConnection::new())),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        store.update(cx, |store, cx| store.cancel_connection(&Agent::Stub, cx));
+        store.read_with(cx, |store, cx| {
+            assert_eq!(store.entry(&Agent::Stub), Some(&entry));
+            assert_eq!(
+                store.connection_status(&Agent::Stub, cx),
+                AgentConnectionStatus::Connected
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_dropped_connecting_entry_keeps_connecting(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", serde_json::json!({})).await;
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        let store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
+        let started = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let entry = store.update(cx, |store, cx| {
+            store.request_connection(
+                Agent::Stub,
+                Rc::new(PendingAgentServer {
+                    started: started.clone(),
+                    dropped: dropped.clone(),
+                }),
+                cx,
+            )
+        });
+        let pending = entry.read_with(cx, |entry, _| entry.wait_for_connection());
+        cx.run_until_parked();
+        assert!(started.load(Ordering::SeqCst));
+
+        // Removing the agent from settings drops its entry, which drops the cancel sender.
+        store.update(cx, |store, _| store.entries.remove(&Agent::Stub));
+        drop(entry);
+        cx.run_until_parked();
+
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert!(pending.now_or_never().is_none());
     }
 
     #[gpui::test]
