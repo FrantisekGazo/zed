@@ -1368,14 +1368,66 @@ impl ConversationView {
         self.reset(window, cx);
     }
 
+    /// Lets the agent install its newer version, then reconnects to it.
+    pub(crate) fn update_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let agent_id = self.agent.agent_id();
+        self.agent_server_store.update(cx, |store, _| {
+            store.approve_agent_update(&agent_id);
+        });
+        // Agents may save a session only once it has messages, so loading the empty one on
+        // the new version, or on the old one after Stop, fails with "Resource not found".
+        let resume_session = self
+            .root_thread_view()
+            .is_some_and(|view| !view.read(cx).thread.read(cx).entries().is_empty());
+        // The shared connection may already run the newer version, after another thread
+        // updated it.
+        if self
+            .connection_store
+            .read(cx)
+            .new_version_available(&self.connection_key)
+            .is_some()
+        {
+            self.connection_store.update(cx, |store, cx| {
+                store.restart_connection(self.connection_key.clone(), self.agent.clone(), cx);
+            });
+        }
+        self.restart(resume_session, window, cx);
+    }
+
+    /// Stops installing an approved update and reconnects to the older installed version,
+    /// which offers the update again.
+    fn stop_agent_update(&mut self, cx: &mut Context<Self>) {
+        let agent_id = self.agent.agent_id();
+        self.agent_server_store.update(cx, |store, _| {
+            store.revoke_agent_update(&agent_id);
+        });
+        self.connection_store.update(cx, |store, cx| {
+            store.cancel_connection(&self.connection_key, cx);
+        });
+    }
+
+    fn is_installing_agent_update(&self, cx: &App) -> bool {
+        matches!(self.server_state, ServerState::Loading { .. })
+            && self.loading_status.is_some()
+            && self
+                .agent_server_store
+                .read(cx)
+                .is_agent_update_approved(&self.agent.agent_id())
+    }
+
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restart(true, window, cx);
+    }
+
+    /// Like [`Self::reset`], but `resume_session: false` starts the thread on a new session.
+    fn restart(&mut self, resume_session: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (resume_session_id, work_dirs, title) = self
             .root_thread_view()
             .map(|thread_view| {
                 let tv = thread_view.read(cx);
                 let thread = tv.thread.read(cx);
                 (
-                    Some(thread.session_id().clone()),
+                    resume_session.then(|| thread.session_id().clone()),
                     thread.work_dirs().cloned(),
                     thread.title(),
                 )
@@ -1402,6 +1454,10 @@ impl ConversationView {
                 (session_id, work_dirs, title)
             });
 
+        if !resume_session {
+            // Later resets, e.g. after Stop or Retry, must not load the old session either.
+            self.root_session_id = None;
+        }
         self.clear_resolved_request_elicitations(cx);
         self.loading_status = None;
 
@@ -1474,20 +1530,25 @@ impl ConversationView {
             };
 
         let connection_entry_subscription = connection_entry.map(|connection_entry| {
-            cx.subscribe(&connection_entry, |this, _entry, event, cx| match event {
-                AgentConnectionEntryEvent::NewVersionAvailable(version) => {
-                    if let Some(thread) = this.root_thread_view() {
-                        thread.update(cx, |thread, cx| {
-                            thread.new_server_version_available = Some(version.clone());
-                            cx.notify();
-                        });
+            cx.subscribe_in(
+                &connection_entry,
+                window,
+                |this, _entry, event, window, cx| match event {
+                    AgentConnectionEntryEvent::NewVersionAvailable(version) => {
+                        if let Some(thread) = this.root_thread_view() {
+                            thread.update(cx, |thread, cx| {
+                                thread.new_server_version_available = Some(version.clone());
+                                cx.notify();
+                            });
+                        }
                     }
-                }
-                AgentConnectionEntryEvent::LoadingStatusChanged(status) => {
-                    this.loading_status = status.clone();
-                    cx.notify();
-                }
-            })
+                    AgentConnectionEntryEvent::LoadingStatusChanged(status) => {
+                        this.loading_status = status.clone();
+                        cx.notify();
+                    }
+                    AgentConnectionEntryEvent::ConnectionCancelled => this.reset(window, cx),
+                },
+            )
         });
 
         let side = crate::agent_sidebar_side(cx);
@@ -1917,9 +1978,16 @@ impl ConversationView {
                 })
             });
 
+        let new_server_version_available = if thread.read(cx).parent_session_id().is_none() {
+            self.connection_store
+                .read(cx)
+                .new_version_available(&self.connection_key)
+        } else {
+            None
+        };
         let weak = cx.weak_entity();
         cx.new(|cx| {
-            ThreadView::new(
+            let mut thread_view = ThreadView::new(
                 self.thread_id,
                 thread,
                 conversation,
@@ -1944,7 +2012,9 @@ impl ConversationView {
                 subscriptions,
                 window,
                 cx,
-            )
+            );
+            thread_view.new_server_version_available = new_server_version_available;
+            thread_view
         })
     }
 
@@ -4149,6 +4219,7 @@ impl Render for ConversationView {
                     .size_full()
                     .items_center()
                     .justify_center()
+                    .gap_2()
                     .child(
                         Label::new(label_text).color(Color::Muted).with_animation(
                             "loading-agent-label",
@@ -4158,6 +4229,17 @@ impl Render for ConversationView {
                             |label, delta| label.alpha(delta),
                         ),
                     )
+                    .when(self.is_installing_agent_update(cx), |this| {
+                        this.child(
+                            div().debug_selector(|| "stop-agent-update".into()).child(
+                                Button::new("stop-agent-update", "Stop")
+                                    .label_size(LabelSize::Small)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.stop_agent_update(cx);
+                                    })),
+                            ),
+                        )
+                    })
                     .into_any()
             }
             ServerState::LoadError { error: e, .. } => v_flex()
@@ -4503,6 +4585,7 @@ pub(crate) mod tests {
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
     use workspace::{Item, MultiWorkspace};
 
     use crate::agent_panel;
@@ -11701,6 +11784,346 @@ pub(crate) mod tests {
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
             self
         }
+    }
+
+    /// Agent server whose first connection reports a newer version while connecting,
+    /// like a registry agent that started an older installed version, and connects
+    /// once released.
+    pub(crate) struct OutdatedAgentServer {
+        connection: StubAgentConnection,
+        new_version: &'static str,
+        release: Arc<parking_lot::Mutex<Option<futures::channel::oneshot::Receiver<()>>>>,
+        new_version_tx: Arc<parking_lot::Mutex<Option<watch::Sender<Option<String>>>>>,
+    }
+
+    /// Reports a version on the first connection of an [`OutdatedAgentServer`] again.
+    pub(crate) struct OutdatedAgentReporter(
+        Arc<parking_lot::Mutex<Option<watch::Sender<Option<String>>>>>,
+    );
+
+    impl OutdatedAgentReporter {
+        pub(crate) fn report_version(&self, version: &str) {
+            if let Some(new_version_tx) = self.0.lock().as_mut() {
+                new_version_tx.send(Some(version.to_string())).ok();
+            }
+        }
+    }
+
+    impl OutdatedAgentServer {
+        pub(crate) fn new(
+            connection: StubAgentConnection,
+            new_version: &'static str,
+        ) -> (Self, futures::channel::oneshot::Sender<()>) {
+            let (release_tx, release_rx) = futures::channel::oneshot::channel();
+            (
+                Self {
+                    connection,
+                    new_version,
+                    release: Arc::new(parking_lot::Mutex::new(Some(release_rx))),
+                    new_version_tx: Arc::default(),
+                },
+                release_tx,
+            )
+        }
+
+        pub(crate) fn reporter(&self) -> OutdatedAgentReporter {
+            OutdatedAgentReporter(self.new_version_tx.clone())
+        }
+    }
+
+    impl AgentServer for OutdatedAgentServer {
+        fn logo(&self) -> ui::IconName {
+            ui::IconName::ZedAgent
+        }
+
+        fn agent_id(&self) -> AgentId {
+            "Test".into()
+        }
+
+        fn connect(
+            &self,
+            mut delegate: AgentServerDelegate,
+            _project: Entity<Project>,
+            cx: &mut App,
+        ) -> Task<gpui::Result<Rc<dyn AgentConnection>>> {
+            let release = self.release.lock().take();
+            // Reconnecting after the update starts the newer version, which reports nothing.
+            if release.is_some() {
+                *self.new_version_tx.lock() = delegate.take_new_version_available_tx();
+            }
+            let reporter = self.reporter();
+            let connection = self.connection.clone();
+            let new_version = self.new_version;
+            cx.foreground_executor().spawn(async move {
+                if let Some(release) = release {
+                    reporter.report_version(new_version);
+                    release.await.ok();
+                }
+                Ok(Rc::new(connection) as Rc<dyn AgentConnection>)
+            })
+        }
+
+        fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
+            self
+        }
+    }
+
+    #[gpui::test]
+    async fn test_new_version_callout_after_starting_older_version(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (server, release) = OutdatedAgentServer::new(
+            StubAgentConnection::new().with_supports_load_session(true),
+            "2.0.0",
+        );
+        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        release.send(()).expect("connection is pending");
+        cx.run_until_parked();
+
+        let thread_view = active_thread(&conversation_view, cx);
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.new_server_version_available.clone()),
+            Some("2.0.0".into())
+        );
+        assert!(cx.debug_bounds("new-version-callout").is_some());
+
+        thread_view.update(cx, |view, cx| view.dismiss_new_version_callout(cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("new-version-callout").is_none());
+
+        // The next thread on the shared connection asks again.
+        conversation_view.update_in(cx, |view, window, cx| view.reset(window, cx));
+        cx.run_until_parked();
+        let thread_view = active_thread(&conversation_view, cx);
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.new_server_version_available.clone()),
+            Some("2.0.0".into())
+        );
+        assert!(cx.debug_bounds("new-version-callout").is_some());
+
+        let (agent_server_store, connection_store, connection_key) =
+            conversation_view.read_with(cx, |view, _| {
+                (
+                    view.agent_server_store.clone(),
+                    view.connection_store.clone(),
+                    view.connection_key.clone(),
+                )
+            });
+        let old_entry = connection_store.read_with(cx, |store, _| {
+            store
+                .entry(&connection_key)
+                .cloned()
+                .expect("connection is shared")
+        });
+        conversation_view.update_in(cx, |view, window, cx| view.update_agent(window, cx));
+        cx.run_until_parked();
+
+        assert!(agent_server_store.read_with(cx, |store, _| {
+            store.is_agent_update_approved(&AgentId::new("Test"))
+        }));
+        let new_entry =
+            connection_store.read_with(cx, |store, _| store.entry(&connection_key).cloned());
+        assert!(new_entry.is_some_and(|entry| entry != old_entry));
+        let reconnected_thread_view = active_thread(&conversation_view, cx);
+        assert_ne!(reconnected_thread_view, thread_view);
+        assert_eq!(
+            reconnected_thread_view
+                .read_with(cx, |view, _| view.new_server_version_available.clone()),
+            None
+        );
+    }
+
+    /// Registry agent with an older version installed. Every connection reports "2.0.0" as
+    /// available and starts the older version once released, except the second one, which
+    /// stands in for the approved update and keeps installing until it is dropped.
+    struct UpdatingAgentServer {
+        connection: StubAgentConnection,
+        connects: Arc<AtomicUsize>,
+        install_dropped: Arc<AtomicBool>,
+        release: Arc<Mutex<Option<futures::channel::oneshot::Sender<()>>>>,
+    }
+
+    impl UpdatingAgentServer {
+        fn release(release: &Mutex<Option<futures::channel::oneshot::Sender<()>>>) {
+            release
+                .lock()
+                .take()
+                .expect("an older version is starting")
+                .send(())
+                .expect("connection is pending");
+        }
+    }
+
+    impl AgentServer for UpdatingAgentServer {
+        fn logo(&self) -> ui::IconName {
+            ui::IconName::ZedAgent
+        }
+
+        fn agent_id(&self) -> AgentId {
+            "Test".into()
+        }
+
+        fn connect(
+            &self,
+            mut delegate: AgentServerDelegate,
+            _project: Entity<Project>,
+            cx: &mut App,
+        ) -> Task<gpui::Result<Rc<dyn AgentConnection>>> {
+            let is_install_connection = self.connects.fetch_add(1, AtomicOrdering::SeqCst) == 1;
+            if is_install_connection {
+                // Held until dropped, like a running install.
+                let mut loading_status_tx = delegate.take_loading_status_tx();
+                let install_dropped = self.install_dropped.clone();
+                return cx.foreground_executor().spawn(async move {
+                    let _guard =
+                        util::defer(move || install_dropped.store(true, AtomicOrdering::SeqCst));
+                    if let Some(loading_status_tx) = loading_status_tx.as_mut() {
+                        loading_status_tx
+                            .send(Some("Installing 2.0.0…".into()))
+                            .ok();
+                    }
+                    futures::future::pending().await
+                });
+            }
+
+            let mut new_version_tx = delegate.take_new_version_available_tx();
+            let (release_tx, release_rx) = futures::channel::oneshot::channel();
+            *self.release.lock() = Some(release_tx);
+            let connection = self.connection.clone();
+            cx.foreground_executor().spawn(async move {
+                if let Some(tx) = new_version_tx.as_mut() {
+                    tx.send(Some("2.0.0".into())).ok();
+                }
+                release_rx.await.ok();
+                Ok(Rc::new(connection) as Rc<dyn AgentConnection>)
+            })
+        }
+
+        fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
+            self
+        }
+    }
+
+    #[gpui::test]
+    async fn test_stop_agent_update_restarts_older_version(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connects = Arc::new(AtomicUsize::new(0));
+        let install_dropped = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(Mutex::new(None));
+        let server = UpdatingAgentServer {
+            connection: StubAgentConnection::new().with_supports_load_session(true),
+            connects: connects.clone(),
+            install_dropped: install_dropped.clone(),
+            release: release.clone(),
+        };
+        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        UpdatingAgentServer::release(&release);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("new-version-callout").is_some());
+        let session_id = conversation_view.read_with(cx, |view, _| view.root_session_id.clone());
+        assert!(session_id.is_some());
+
+        conversation_view.update_in(cx, |view, window, cx| view.update_agent(window, cx));
+        cx.run_until_parked();
+        conversation_view.read_with(cx, |view, cx| {
+            assert!(matches!(view.server_state, ServerState::Loading { .. }));
+            assert_eq!(view.loading_status.as_deref(), Some("Installing 2.0.0…"));
+            assert!(view.is_installing_agent_update(cx));
+        });
+
+        // A second thread of the agent waits on the same install.
+        let other_view = cx.update(|window, cx| {
+            let (agent, connection_store, connection_key, workspace, project) = conversation_view
+                .read_with(cx, |view, _| {
+                    (
+                        view.agent.clone(),
+                        view.connection_store.clone(),
+                        view.connection_key.clone(),
+                        view.workspace.clone(),
+                        view.project.clone(),
+                    )
+                });
+            cx.new(|cx| {
+                ConversationView::new(
+                    agent,
+                    connection_store,
+                    connection_key,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    workspace,
+                    project,
+                    None,
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        other_view.read_with(cx, |view, _| {
+            assert!(matches!(view.server_state, ServerState::Loading { .. }));
+        });
+        assert_eq!(connects.load(AtomicOrdering::SeqCst), 2);
+
+        let stop_button = cx
+            .debug_bounds("stop-agent-update")
+            .expect("Stop shows while the update installs");
+        cx.simulate_click(stop_button.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            install_dropped.load(AtomicOrdering::SeqCst),
+            "stopping drops the install"
+        );
+        assert!(cx.debug_bounds("stop-agent-update").is_none());
+        conversation_view.read_with(cx, |view, _| assert_eq!(view.loading_status, None));
+        let agent_server_store =
+            conversation_view.read_with(cx, |view, _| view.agent_server_store.clone());
+        assert!(agent_server_store.read_with(cx, |store, _| {
+            !store.is_agent_update_approved(&AgentId::new("Test"))
+        }));
+        // Both threads restart on one new connection.
+        assert_eq!(connects.load(AtomicOrdering::SeqCst), 3);
+
+        UpdatingAgentServer::release(&release);
+        cx.run_until_parked();
+        for view in [&conversation_view, &other_view] {
+            view.read_with(cx, |view, _| {
+                assert!(matches!(view.server_state, ServerState::Connected(_)));
+            });
+        }
+        let new_session_id =
+            conversation_view.read_with(cx, |view, _| view.root_session_id.clone());
+        assert!(new_session_id.is_some());
+        assert_ne!(
+            new_session_id, session_id,
+            "an empty thread starts a new session instead of loading one the agent never saved"
+        );
+        assert!(cx.debug_bounds("new-version-callout").is_some());
+    }
+
+    #[gpui::test]
+    async fn test_first_install_shows_no_stop_button(cx: &mut TestAppContext) {
+        init_test(cx);
+        let server = UpdatingAgentServer {
+            connection: StubAgentConnection::new(),
+            // The first connection installs, as when no version is installed yet.
+            connects: Arc::new(AtomicUsize::new(1)),
+            install_dropped: Arc::default(),
+            release: Arc::default(),
+        };
+        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        cx.run_until_parked();
+
+        conversation_view.read_with(cx, |view, cx| {
+            assert_eq!(view.loading_status.as_deref(), Some("Installing 2.0.0…"));
+            assert!(!view.is_installing_agent_update(cx));
+        });
+        assert!(cx.debug_bounds("stop-agent-update").is_none());
     }
 
     struct FailingAgentServer;

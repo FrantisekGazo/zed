@@ -1,14 +1,16 @@
 use std::{
     any::Any,
+    cell::RefCell,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{Arc, LazyLock},
     time::Duration,
 };
 
 use anyhow::{Context as _, Result, bail};
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use fs::Fs;
-use github_releases::{AssetKind, ServerAsset};
+use github_releases::{AssetKind, DownloadProgress, DownloadProgressCallback, ServerAsset};
 use gpui::{
     AppContext as _, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription, Task,
     TaskExt,
@@ -209,6 +211,8 @@ pub struct AgentServerStore {
     // A remote client launches agents itself, so this store never learns when they exit
     // and keeps the lease of every version it resolved for one.
     remote_client_installation_leases: HashMap<Arc<Path>, AgentInstallationLease>,
+    // Kept here because `reregister_agents` rebuilds the agents.
+    approved_agent_updates: HashSet<AgentId>,
 }
 
 pub struct AgentServersUpdated;
@@ -368,7 +372,18 @@ impl AgentServerStore {
                 Option<watch::Sender<Option<String>>>,
             ),
         > = HashMap::default();
+        // A `get_command` that is still running reports a newer version through the slot
+        // it was started with, so a rebuilt agent keeps using that slot.
+        let mut new_version_available_slots = HashMap::default();
         for (name, mut entry) in self.external_agents.drain() {
+            if let Some(agent) = entry
+                .server
+                .as_any()
+                .downcast_ref::<LocalRegistryArchiveAgent>()
+            {
+                new_version_available_slots
+                    .insert(name.clone(), agent.new_version_available_tx.clone());
+            }
             if let Some(version) = entry.server.version().cloned() {
                 let new_version_available_tx = entry.server.take_new_version_available_tx();
                 let loading_status_tx = entry.server.take_loading_status_tx();
@@ -415,6 +430,7 @@ impl AgentServerStore {
                                 continue;
                             }
 
+                            let update_approved = self.approved_agent_updates.contains(&agent_name);
                             self.external_agents.insert(
                                 agent_name,
                                 ExternalAgentEntry::new(
@@ -430,8 +446,9 @@ impl AgentServerStore {
                                         version: agent.metadata.version.clone(),
                                         targets: agent.targets.clone(),
                                         env: env.clone(),
-                                        new_version_available_tx: None,
+                                        new_version_available_tx: Rc::default(),
                                         loading_status_tx: None,
+                                        update_approved,
                                     })
                                         as Box<dyn ExternalAgentServer>,
                                     ExternalAgentSource::Registry,
@@ -486,6 +503,14 @@ impl AgentServerStore {
                     tx.send(Some(new_version.to_string())).ok();
                 }
             } else {
+                if let Some(slot) = new_version_available_slots.remove(name)
+                    && let Some(agent) = entry
+                        .server
+                        .as_any_mut()
+                        .downcast_mut::<LocalRegistryArchiveAgent>()
+                {
+                    agent.new_version_available_tx = slot;
+                }
                 if let Some(tx) = new_version_available_tx {
                     entry.server.set_new_version_available_tx(tx);
                 }
@@ -575,6 +600,7 @@ impl AgentServerStore {
             },
             external_agents: HashMap::default(),
             remote_client_installation_leases: HashMap::default(),
+            approved_agent_updates: HashSet::default(),
         };
         this.agent_servers_settings_changed(cx);
         this
@@ -593,6 +619,7 @@ impl AgentServerStore {
             },
             external_agents: HashMap::default(),
             remote_client_installation_leases: HashMap::default(),
+            approved_agent_updates: HashSet::default(),
         }
     }
 
@@ -601,6 +628,7 @@ impl AgentServerStore {
             state: AgentServerStoreState::Collab,
             external_agents: HashMap::default(),
             remote_client_installation_leases: HashMap::default(),
+            approved_agent_updates: HashSet::default(),
         }
     }
 
@@ -656,6 +684,38 @@ impl AgentServerStore {
                 .is_some_and(|(_, client)| !client.has_wsl_interop()),
             _ => false,
         }
+    }
+
+    /// Lets new connections of a registry agent in this project install the registry's
+    /// version instead of starting an older installed one. Not persisted.
+    pub fn approve_agent_update(&mut self, agent_id: &AgentId) {
+        self.set_agent_update_approved(agent_id, true);
+    }
+
+    /// Takes back [`Self::approve_agent_update`], so new connections start the older
+    /// installed version again.
+    pub fn revoke_agent_update(&mut self, agent_id: &AgentId) {
+        self.set_agent_update_approved(agent_id, false);
+    }
+
+    fn set_agent_update_approved(&mut self, agent_id: &AgentId, approved: bool) {
+        if approved {
+            self.approved_agent_updates.insert(agent_id.clone());
+        } else {
+            self.approved_agent_updates.remove(agent_id);
+        }
+        if let Some(agent) = self.external_agents.get_mut(agent_id).and_then(|entry| {
+            entry
+                .server
+                .as_any_mut()
+                .downcast_mut::<LocalRegistryArchiveAgent>()
+        }) {
+            agent.update_approved = approved;
+        }
+    }
+
+    pub fn is_agent_update_approved(&self, agent_id: &AgentId) -> bool {
+        self.approved_agent_updates.contains(agent_id)
     }
 
     pub fn has_external_agents(&self) -> bool {
@@ -747,6 +807,13 @@ impl AgentServerStore {
                 }
                 if let Some(loading_status_tx) = loading_status_tx {
                     agent.set_loading_status_tx(loading_status_tx);
+                }
+                // A remote client can't approve updates, so it installs them as before.
+                if let Some(agent) = agent
+                    .as_any_mut()
+                    .downcast_mut::<LocalRegistryArchiveAgent>()
+                {
+                    agent.update_approved = true;
                 }
                 anyhow::Ok(agent.get_command(vec![], extra_env, &mut cx.to_async()))
             })?
@@ -1023,8 +1090,34 @@ struct LocalRegistryArchiveAgent {
     version: SharedString,
     targets: HashMap<String, RegistryTargetConfig>,
     env: HashMap<String, String>,
-    new_version_available_tx: Option<watch::Sender<Option<String>>>,
+    // Shared with `get_command`, which reports the registry's version after it
+    // started an older installed one.
+    new_version_available_tx: Rc<RefCell<Option<watch::Sender<Option<String>>>>>,
     loading_status_tx: Option<watch::Sender<Option<String>>>,
+    update_approved: bool,
+}
+
+fn install_status(version: &str, progress: DownloadProgress) -> String {
+    match progress {
+        DownloadProgress::Downloading {
+            downloaded,
+            total: Some(total),
+        } if total > 0 => {
+            let percent = (downloaded.saturating_mul(100) / total).min(100);
+            format!(
+                "Installing {version}… {} of {} ({percent}%)",
+                util::size::format_file_size(downloaded, true),
+                util::size::format_file_size(total, true),
+            )
+        }
+        DownloadProgress::Downloading { downloaded, .. } => format!(
+            "Installing {version}… {}",
+            util::size::format_file_size(downloaded, true)
+        ),
+        DownloadProgress::Extracting => {
+            format!("Installing {version}… extracting")
+        }
+    }
 }
 
 impl ExternalAgentServer for LocalRegistryArchiveAgent {
@@ -1033,11 +1126,11 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
     }
 
     fn take_new_version_available_tx(&mut self) -> Option<watch::Sender<Option<String>>> {
-        self.new_version_available_tx.take()
+        self.new_version_available_tx.borrow_mut().take()
     }
 
     fn set_new_version_available_tx(&mut self, tx: watch::Sender<Option<String>>) {
-        self.new_version_available_tx = Some(tx);
+        self.new_version_available_tx.replace(Some(tx));
     }
 
     fn take_loading_status_tx(&mut self) -> Option<watch::Sender<Option<String>>> {
@@ -1064,6 +1157,8 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
         let settings_env = self.env.clone();
         let version = self.version.clone();
         let loading_status_tx = self.loading_status_tx.take();
+        let new_version_available_tx = self.new_version_available_tx.clone();
+        let update_approved = self.update_approved;
 
         cx.spawn(async move |cx| {
             let mut env = project_environment
@@ -1096,19 +1191,59 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
                 sha256: target_config.sha256.as_deref(),
                 asset: registry_asset_for_url(&target_config.archive)?,
             };
-            let installed = archive
-                .ensure_installed(
-                    &installation_dir,
-                    fs.as_ref(),
-                    http_client,
-                    cx.background_executor(),
-                    || {
-                        if let Some(mut tx) = loading_status_tx {
-                            tx.send(Some(format!("Installing {version}…"))).ok();
-                        }
-                    },
-                )
-                .await?;
+            // Downloading an update can take very long, so while an older version is
+            // installed, the update waits for the user's approval.
+            let older_installation =
+                if update_approved || archive.is_installed(&installation_dir, fs.as_ref()).await {
+                    None
+                } else {
+                    registry_archive::lease_older_installed_version(
+                        fs.as_ref(),
+                        &installation_dir,
+                        &version,
+                        &target_config.cmd,
+                    )
+                    .await
+                };
+            let runs_older_version = older_installation.is_some();
+            let installed = match older_installation {
+                Some(installed) => installed,
+                None => {
+                    let loading_status = loading_status_tx
+                        .map(|tx| Arc::new(parking_lot::Mutex::new((tx, String::new()))));
+                    let on_progress = loading_status.clone().map(|status| {
+                        let version = version.clone();
+                        Arc::new(move |progress| {
+                            let text = install_status(version.as_ref(), progress);
+                            let (tx, last_text) = &mut *status.lock();
+                            // Progress arrives for every chunk written, but the formatted text
+                            // changes far less often.
+                            if *last_text != text {
+                                tx.send(Some(text.clone())).ok();
+                                *last_text = text;
+                            }
+                        }) as DownloadProgressCallback
+                    });
+                    archive
+                        .ensure_installed(
+                            &installation_dir,
+                            fs.as_ref(),
+                            http_client,
+                            cx.background_executor(),
+                            || {
+                                if let Some(status) = loading_status {
+                                    status
+                                        .lock()
+                                        .0
+                                        .send(Some(format!("Installing {version}…")))
+                                        .ok();
+                                }
+                            },
+                            on_progress,
+                        )
+                        .await?
+                }
+            };
 
             let cmd = &target_config.cmd;
 
@@ -1145,16 +1280,29 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
                 }
             };
 
-            cx.background_spawn(async move {
-                registry_archive::remove_stale_versions(
-                    fs.as_ref(),
-                    &installation_dir,
-                    &installed.directory,
-                )
-                .await
-                .log_err();
-            })
-            .detach();
+            // Cleanup removes the versions installed before the one it's given, so running
+            // it for an older version could remove the one the user is about to update to.
+            if runs_older_version {
+                if let Some(tx) = new_version_available_tx.borrow_mut().as_mut() {
+                    tx.send(Some(version.to_string())).ok();
+                }
+            } else {
+                cx.background_spawn({
+                    let fs = fs.clone();
+                    let installation_dir = installation_dir.clone();
+                    let directory = installed.directory.clone();
+                    async move {
+                        registry_archive::remove_stale_versions(
+                            fs.as_ref(),
+                            &installation_dir,
+                            &directory,
+                        )
+                        .await
+                        .log_err();
+                    }
+                })
+                .detach();
+            }
 
             let mut args = target_config.args.clone();
             args.extend(extra_args);
@@ -1520,7 +1668,8 @@ impl settings::Settings for AllAgentServersSettings {
 mod tests {
     use super::*;
     use crate::agent_registry_store::{
-        AgentRegistryStore, RegistryAgent, RegistryAgentMetadata, RegistryNpxAgent,
+        AgentRegistryStore, RegistryAgent, RegistryAgentMetadata, RegistryBinaryAgent,
+        RegistryNpxAgent,
     };
     use crate::worktree_store::{WorktreeIdCounter, WorktreeStore};
     use gpui::TestAppContext;
@@ -1530,6 +1679,16 @@ mod tests {
 
     #[cfg(feature = "test-support")]
     const TEST_ARCHIVE_URL: &str = "https://example.test/agent";
+
+    fn archive_version_dir(installation_dir: &Path, version: &str, url: &str) -> PathBuf {
+        ArchiveSpec {
+            version,
+            url,
+            sha256: None,
+            asset: ServerAsset::RawBinary("agent".into()),
+        }
+        .version_dir(installation_dir)
+    }
 
     #[cfg(feature = "test-support")]
     fn static_http_client(body: Vec<u8>) -> Arc<dyn HttpClient> {
@@ -1587,9 +1746,57 @@ mod tests {
                 version: "1.0.0".into(),
                 targets,
                 env: HashMap::default(),
-                new_version_available_tx: None,
+                new_version_available_tx: Rc::default(),
                 loading_status_tx: None,
+                update_approved: false,
             }
+        })
+    }
+
+    #[cfg(feature = "test-support")]
+    fn counting_http_client(
+        body: Vec<u8>,
+    ) -> (Arc<dyn HttpClient>, Arc<std::sync::atomic::AtomicUsize>) {
+        let request_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let http_client = FakeHttpClient::create({
+            let request_count = request_count.clone();
+            move |_| {
+                request_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = body.clone();
+                async move {
+                    Ok(Response::builder()
+                        .status(200)
+                        .header(http_client::http::header::CONTENT_LENGTH, body.len())
+                        .body(AsyncBody::from(body))?)
+                }
+            }
+        });
+        (http_client, request_count)
+    }
+
+    #[cfg(feature = "test-support")]
+    fn install_archive_version(installation_dir: &Path, version: &str) -> PathBuf {
+        let version_dir = archive_version_dir(installation_dir, version, TEST_ARCHIVE_URL);
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(version_dir.join("agent"), version).unwrap();
+        version_dir
+    }
+
+    fn make_binary_agent(id: &str, version: &str) -> RegistryAgent {
+        let id = SharedString::from(id.to_string());
+        RegistryAgent::Binary(RegistryBinaryAgent {
+            metadata: RegistryAgentMetadata {
+                id: AgentId::new(id.clone()),
+                name: id,
+                description: SharedString::from(""),
+                version: SharedString::from(version.to_string()),
+                repository: None,
+                website: None,
+                license_url: None,
+                icon_path: None,
+            },
+            targets: HashMap::default(),
+            supports_current_platform: true,
         })
     }
 
@@ -2295,5 +2502,373 @@ printf '%s' 'repaired agent' > node_modules/@scope/agent/bin/agent.js
                 "agent-b tx should have been transferred"
             );
         });
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    async fn registry_archive_starts_older_installed_version_without_download(
+        cx: &mut TestAppContext,
+    ) {
+        init_test_settings(cx);
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let installation_dir = temp_dir.path().join("agent");
+        let oldest_version_dir = install_archive_version(&installation_dir, "0.8.0");
+        let old_version_dir = install_archive_version(&installation_dir, "0.9.0");
+        // Newer than 0.9.0 by semver, but not as a string.
+        let older_version_dir = install_archive_version(&installation_dir, "0.10.0");
+        // Newer, but its command is missing.
+        let broken_version_dir = archive_version_dir(&installation_dir, "0.9.5", TEST_ARCHIVE_URL);
+        std::fs::create_dir_all(&broken_version_dir).unwrap();
+        // Not older than the registry's version.
+        let same_version_dir = archive_version_dir(
+            &installation_dir,
+            "1.0.0",
+            "https://example.test/other-agent",
+        );
+        std::fs::create_dir_all(&same_version_dir).unwrap();
+        std::fs::write(same_version_dir.join("agent"), "1.0.0").unwrap();
+
+        let (http_client, request_count) = counting_http_client(b"new agent".to_vec());
+        let mut agent =
+            make_registry_archive_agent(cx, installation_dir.clone(), http_client, None);
+        let (new_version_tx, mut new_version_rx) = watch::channel(None);
+        let (loading_status_tx, mut loading_status_rx) = watch::channel(None);
+        agent.set_new_version_available_tx(new_version_tx);
+        agent.set_loading_status_tx(loading_status_tx);
+
+        let resolved = cx
+            .update(|cx| agent.get_command(Vec::new(), HashMap::default(), &mut cx.to_async()))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(resolved.command.path, older_version_dir.join("agent"));
+        assert_eq!(new_version_rx.borrow().as_deref(), Some("1.0.0"));
+        assert_eq!(loading_status_rx.borrow().as_deref(), None);
+        assert_eq!(request_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let fs = fs::RealFs::new(None, cx.executor());
+        assert!(
+            AgentInstallationLease::is_held_for(fs.as_ref(), &older_version_dir)
+                .await
+                .unwrap()
+        );
+        for version_dir in [
+            &oldest_version_dir,
+            &old_version_dir,
+            &older_version_dir,
+            &broken_version_dir,
+            &same_version_dir,
+        ] {
+            assert!(version_dir.exists(), "{version_dir:?} was removed");
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    async fn registry_archive_starts_installed_registry_version(cx: &mut TestAppContext) {
+        init_test_settings(cx);
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let installation_dir = temp_dir.path().join("agent");
+        let older_version_dir = install_archive_version(&installation_dir, "0.9.0");
+        let registry_version_dir = install_archive_version(&installation_dir, "1.0.0");
+
+        let (http_client, request_count) = counting_http_client(b"new agent".to_vec());
+        let mut agent =
+            make_registry_archive_agent(cx, installation_dir.clone(), http_client, None);
+        let (new_version_tx, mut new_version_rx) = watch::channel(None);
+        agent.set_new_version_available_tx(new_version_tx);
+
+        let command = cx
+            .update(|cx| agent.get_command(Vec::new(), HashMap::default(), &mut cx.to_async()))
+            .await
+            .unwrap()
+            .command;
+        cx.run_until_parked();
+
+        assert_eq!(command.path, registry_version_dir.join("agent"));
+        assert_eq!(new_version_rx.borrow().as_deref(), None);
+        assert_eq!(request_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!older_version_dir.exists());
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    async fn registry_archive_without_semver_version_installs_it(cx: &mut TestAppContext) {
+        init_test_settings(cx);
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let installation_dir = temp_dir.path().join("agent");
+        install_archive_version(&installation_dir, "0.9.0");
+
+        let (http_client, request_count) = counting_http_client(b"new agent".to_vec());
+        let mut agent =
+            make_registry_archive_agent(cx, installation_dir.clone(), http_client, None);
+        agent.version = "latest".into();
+        let (new_version_tx, mut new_version_rx) = watch::channel(None);
+        agent.set_new_version_available_tx(new_version_tx);
+
+        let command = cx
+            .update(|cx| agent.get_command(Vec::new(), HashMap::default(), &mut cx.to_async()))
+            .await
+            .unwrap()
+            .command;
+        cx.run_until_parked();
+
+        assert_eq!(
+            command.path,
+            archive_version_dir(&installation_dir, "latest", TEST_ARCHIVE_URL).join("agent")
+        );
+        assert_eq!(request_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(new_version_rx.borrow().as_deref(), None);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    async fn registry_archive_installs_approved_update(cx: &mut TestAppContext) {
+        init_test_settings(cx);
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let installation_dir = temp_dir.path().join("agent");
+        let older_version_dir = install_archive_version(&installation_dir, "0.9.0");
+
+        let (http_client, request_count) = counting_http_client(b"new agent".to_vec());
+        let mut agent =
+            make_registry_archive_agent(cx, installation_dir.clone(), http_client, None);
+        agent.update_approved = true;
+        let (new_version_tx, mut new_version_rx) = watch::channel(None);
+        let (loading_status_tx, mut loading_status_rx) = watch::channel(None);
+        agent.set_new_version_available_tx(new_version_tx);
+        agent.set_loading_status_tx(loading_status_tx);
+        let registry_version_dir =
+            archive_version_dir(&installation_dir, "1.0.0", TEST_ARCHIVE_URL);
+
+        for _ in 0..2 {
+            let command = cx
+                .update(|cx| agent.get_command(Vec::new(), HashMap::default(), &mut cx.to_async()))
+                .await
+                .unwrap()
+                .command;
+            cx.run_until_parked();
+            assert_eq!(command.path, registry_version_dir.join("agent"));
+        }
+
+        assert_eq!(request_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            loading_status_rx.borrow().as_deref(),
+            Some("Installing 1.0.0… 9B of 9B (100%)")
+        );
+        assert_eq!(new_version_rx.borrow().as_deref(), None);
+        assert!(!older_version_dir.exists());
+    }
+
+    #[test]
+    fn test_install_status_shows_download_progress() {
+        assert_eq!(
+            install_status(
+                "0.117.1",
+                DownloadProgress::Downloading {
+                    downloaded: 12_340_000,
+                    total: Some(45_000_000),
+                }
+            ),
+            "Installing 0.117.1… 12.3MB of 45.0MB (27%)"
+        );
+        assert_eq!(
+            install_status(
+                "0.117.1",
+                DownloadProgress::Downloading {
+                    downloaded: 12_340_000,
+                    total: None,
+                }
+            ),
+            "Installing 0.117.1… 12.3MB"
+        );
+        assert_eq!(
+            install_status(
+                "0.117.1",
+                DownloadProgress::Downloading {
+                    downloaded: 50_000_000,
+                    total: Some(45_000_000),
+                }
+            ),
+            "Installing 0.117.1… 50.0MB of 45.0MB (100%)"
+        );
+        assert_eq!(
+            install_status(
+                "0.117.1",
+                DownloadProgress::Downloading {
+                    downloaded: 5,
+                    total: Some(0),
+                }
+            ),
+            "Installing 0.117.1… 5B"
+        );
+        assert_eq!(
+            install_status("0.117.1", DownloadProgress::Extracting),
+            "Installing 0.117.1… extracting"
+        );
+    }
+
+    #[gpui::test]
+    fn test_agent_update_approval_survives_reregister(cx: &mut TestAppContext) {
+        init_test_settings(cx);
+        let registry = init_registry(
+            cx,
+            vec![
+                make_binary_agent("agent-a", "1.0.0"),
+                make_binary_agent("agent-b", "1.0.0"),
+            ],
+        );
+        set_registry_settings(cx, &["agent-a", "agent-b"]);
+        let store = create_agent_server_store(cx);
+        let update_approved =
+            |store: &gpui::Entity<AgentServerStore>, id: &str, cx: &mut TestAppContext| {
+                store.read_with(cx, |store, _| {
+                    store
+                        .external_agents
+                        .get(&AgentId::new(id.to_string()))
+                        .and_then(|entry| {
+                            entry
+                                .server
+                                .as_any()
+                                .downcast_ref::<LocalRegistryArchiveAgent>()
+                        })
+                        .map(|agent| agent.update_approved)
+                })
+            };
+
+        store.update(cx, |store, _| {
+            store.approve_agent_update(&AgentId::new("agent-a"));
+        });
+        assert_eq!(update_approved(&store, "agent-a", cx), Some(true));
+        assert_eq!(update_approved(&store, "agent-b", cx), Some(false));
+
+        registry.update(cx, |store, cx| {
+            store.set_agents(
+                vec![
+                    make_binary_agent("agent-a", "2.0.0"),
+                    make_binary_agent("agent-b", "2.0.0"),
+                ],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        assert_eq!(update_approved(&store, "agent-a", cx), Some(true));
+        assert_eq!(update_approved(&store, "agent-b", cx), Some(false));
+    }
+
+    #[gpui::test]
+    fn test_revoke_agent_update(cx: &mut TestAppContext) {
+        init_test_settings(cx);
+        init_registry(cx, vec![make_binary_agent("agent-a", "1.0.0")]);
+        set_registry_settings(cx, &["agent-a"]);
+        let store = create_agent_server_store(cx);
+        let agent_id = AgentId::new("agent-a");
+
+        store.update(cx, |store, _| store.approve_agent_update(&agent_id));
+        assert!(store.read_with(cx, |store, _| store.is_agent_update_approved(&agent_id)));
+        store.update(cx, |store, _| store.revoke_agent_update(&agent_id));
+
+        store.read_with(cx, |store, _| {
+            assert!(!store.is_agent_update_approved(&agent_id));
+            let agent = store
+                .external_agents
+                .get(&agent_id)
+                .and_then(|entry| {
+                    entry
+                        .server
+                        .as_any()
+                        .downcast_ref::<LocalRegistryArchiveAgent>()
+                })
+                .expect("registry agent is registered");
+            assert!(!agent.update_approved);
+        });
+    }
+
+    #[gpui::test]
+    fn test_reregister_keeps_new_version_slot_of_running_get_command(cx: &mut TestAppContext) {
+        init_test_settings(cx);
+        let registry = init_registry(cx, vec![make_binary_agent("test-agent", "1.0.0")]);
+        set_registry_settings(cx, &["test-agent"]);
+        let store = create_agent_server_store(cx);
+        let new_version_slot = |store: &gpui::Entity<AgentServerStore>, cx: &mut TestAppContext| {
+            store.read_with(cx, |store, _| {
+                store
+                    .external_agents
+                    .get(&AgentId::new("test-agent"))
+                    .and_then(|entry| {
+                        entry
+                            .server
+                            .as_any()
+                            .downcast_ref::<LocalRegistryArchiveAgent>()
+                    })
+                    .map(|agent| agent.new_version_available_tx.clone())
+                    .expect("archive agent should be registered")
+            })
+        };
+
+        let (tx, mut rx) = watch::channel::<Option<String>>(None);
+        store.update(cx, |store, _| {
+            store
+                .external_agents
+                .get_mut(&AgentId::new("test-agent"))
+                .expect("agent should be registered")
+                .server
+                .set_new_version_available_tx(tx);
+        });
+        // What a running `get_command` holds on to.
+        let running_slot = new_version_slot(&store, cx);
+
+        registry.update(cx, |store, cx| {
+            store.set_agents(vec![make_binary_agent("test-agent", "1.0.0")], cx);
+        });
+        cx.run_until_parked();
+
+        assert!(Rc::ptr_eq(&running_slot, &new_version_slot(&store, cx)));
+        running_slot
+            .borrow_mut()
+            .as_mut()
+            .expect("tx should have been transferred")
+            .send(Some("2.0.0".into()))
+            .ok();
+        assert_eq!(rx.borrow().as_deref(), Some("2.0.0"));
+    }
+
+    #[test]
+    fn parses_archive_cache_dir_versions() {
+        let version_dir = archive_version_dir(
+            Path::new("/tmp/agents"),
+            "0.117.1",
+            "https://example.com/agent.zip",
+        );
+        let dir_name = version_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap();
+        assert_eq!(
+            registry_archive::archive_cache_dir_version(dir_name),
+            Some(Version::new(0, 117, 1))
+        );
+        assert_eq!(
+            registry_archive::archive_cache_dir_version(&format!("{dir_name}.lease")),
+            None
+        );
+        assert_eq!(
+            registry_archive::archive_cache_dir_version(&format!("retired_{dir_name}")),
+            None
+        );
+        assert_eq!(
+            registry_archive::archive_cache_dir_version("v_current"),
+            None
+        );
+        assert_eq!(
+            registry_archive::archive_cache_dir_version(
+                "v_latest_6f083622318fa03e_9eacfcd1d5066127"
+            ),
+            None
+        );
     }
 }

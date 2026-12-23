@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context as _, Result};
 use fs::{FileLock, FileLockKind, Fs, RemoveOptions, RenameOptions};
 use futures::StreamExt;
-use github_releases::ServerAsset;
+use github_releases::{DownloadProgressCallback, ServerAsset};
 use gpui::BackgroundExecutor;
 use http_client::HttpClient;
 use itertools::Itertools as _;
@@ -35,6 +35,7 @@ impl ArchiveSpec<'_> {
         http_client: Arc<dyn HttpClient>,
         executor: &BackgroundExecutor,
         on_installing: impl FnOnce(),
+        on_progress: Option<DownloadProgressCallback>,
     ) -> Result<InstalledArchive> {
         fs.create_dir(base_dir).await?;
         let directory = self.version_dir(base_dir);
@@ -62,19 +63,24 @@ impl ArchiveSpec<'_> {
             Some(digest) => Some(digest.to_owned()),
             None => github_release_asset_sha256(self.url, http_client.clone()).await,
         };
-        github_releases::download_server_asset(
+        github_releases::download_server_asset_with_progress(
             executor,
             http_client,
             self.url,
             sha256.as_deref(),
             &installed.directory,
             self.asset,
+            on_progress,
         )
         .await?;
         Ok(installed)
     }
 
-    fn version_dir(&self, base_dir: &Path) -> PathBuf {
+    pub async fn is_installed(&self, base_dir: &Path, fs: &dyn Fs) -> bool {
+        fs.is_dir(&self.version_dir(base_dir)).await
+    }
+
+    pub(crate) fn version_dir(&self, base_dir: &Path) -> PathBuf {
         let version = sanitize_path_component(self.version);
         let version_hash = format!("{:x}", Sha256::digest(self.version.as_bytes()));
         // Only use the registry's checksum here. Looking up GitHub's digest before
@@ -92,6 +98,87 @@ impl ArchiveSpec<'_> {
             &archive_hash[..16],
         ))
     }
+}
+
+/// Takes the lease on the newest installed version that is older than `version`
+/// and can run `cmd`.
+pub(crate) async fn lease_older_installed_version(
+    fs: &dyn Fs,
+    base_dir: &Path,
+    version: &str,
+    cmd: &str,
+) -> Option<InstalledArchive> {
+    let version_dir = newest_older_installed_version_dir(fs, base_dir, version, cmd).await?;
+    let lease = InstallationLease::acquire(fs, &version_dir).await.log_err();
+    // A cleanup in another Zed process may have removed it before the lease was taken.
+    installed_command_path(fs, &version_dir, cmd).await?;
+    Some(InstalledArchive {
+        directory: version_dir,
+        lease,
+    })
+}
+
+async fn newest_older_installed_version_dir(
+    fs: &dyn Fs,
+    base_dir: &Path,
+    version: &str,
+    cmd: &str,
+) -> Option<PathBuf> {
+    let version = semver::Version::parse(version).ok()?;
+    let mut entries = fs
+        .read_dir(base_dir)
+        .await
+        .with_context(|| format!("reading archive cache directory {base_dir:?}"))
+        .log_err()?;
+    let mut older_versions = Vec::new();
+    while let Some(entry) = entries.next().await {
+        let Some(entry) = entry.log_err() else {
+            continue;
+        };
+        if let Some(installed_version) = entry
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(archive_cache_dir_version)
+            && installed_version < version
+        {
+            older_versions.push((installed_version, entry));
+        }
+    }
+    older_versions.sort_by(|(left, _), (right, _)| right.cmp(left));
+    for (_, version_dir) in older_versions {
+        if installed_command_path(fs, &version_dir, cmd)
+            .await
+            .is_some()
+        {
+            return Some(version_dir);
+        }
+    }
+    None
+}
+
+/// Parses the version from a directory name made by [`ArchiveSpec::version_dir`].
+pub(crate) fn archive_cache_dir_version(dir_name: &str) -> Option<semver::Version> {
+    let name = dir_name.strip_prefix(VERSION_PREFIX)?;
+    let mut parts = name.rsplitn(3, '_');
+    let archive_hash = parts.next()?;
+    let version_hash = parts.next()?;
+    let is_hash = |part: &str| {
+        part.len() == 16 && part.chars().all(|character| character.is_ascii_hexdigit())
+    };
+    if !is_hash(archive_hash) || !is_hash(version_hash) {
+        return None;
+    }
+    semver::Version::parse(parts.next()?).ok()
+}
+
+/// The path of `cmd` in `version_dir`, if it is a relative command that is installed there.
+async fn installed_command_path(fs: &dyn Fs, version_dir: &Path, cmd: &str) -> Option<PathBuf> {
+    let relative_path = cmd.strip_prefix("./").or_else(|| cmd.strip_prefix(".\\"))?;
+    if relative_path.contains("..") {
+        return None;
+    }
+    let cmd_path = version_dir.join(relative_path);
+    fs.is_file(&cmd_path).await.then_some(cmd_path)
 }
 
 async fn github_release_asset_sha256(
@@ -421,9 +508,14 @@ mod tests {
             panic!("unexpected network request: {}", request.uri());
         });
         let installed = archive
-            .ensure_installed(base_dir, fs.as_ref(), client, &executor, || {
-                panic!("unexpected install on a cache hit")
-            })
+            .ensure_installed(
+                base_dir,
+                fs.as_ref(),
+                client,
+                &executor,
+                || panic!("unexpected install on a cache hit"),
+                None,
+            )
             .await
             .expect("offline launch");
         assert_eq!(installed.directory, version_dir);
