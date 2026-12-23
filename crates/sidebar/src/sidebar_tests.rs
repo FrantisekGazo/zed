@@ -2450,6 +2450,7 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
             highlight_positions: Vec::new(),
             worktrees: Vec::new(),
             diff_stats: DiffStats::default(),
+            subagents: Vec::new(),
         }))
     };
 
@@ -2542,6 +2543,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                subagents: Vec::new(),
             })),
             // Active thread with Running status
             ListEntry::Thread(Arc::new(ThreadEntry {
@@ -2569,6 +2571,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                subagents: Vec::new(),
             })),
             // Active thread with Error status
             ListEntry::Thread(Arc::new(ThreadEntry {
@@ -2596,6 +2599,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                subagents: Vec::new(),
             })),
             // Thread with WaitingForConfirmation status, not active
             // remote_connection: None,
@@ -2624,6 +2628,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                subagents: Vec::new(),
             })),
             // Background thread that completed (should show notification)
             // remote_connection: None,
@@ -2652,6 +2657,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                subagents: Vec::new(),
             })),
             // Collapsed project header
             ListEntry::ProjectHeader {
@@ -19044,6 +19050,7 @@ fn test_group_by_worktree_sorts_empty_draft_worktree_first() {
             highlight_positions: Vec::new(),
             worktrees: Vec::new(),
             diff_stats: DiffStats::default(),
+            subagents: Vec::new(),
         })
     };
 
@@ -19303,6 +19310,7 @@ async fn test_recent_threads_keeps_waiting_unread_and_draft_threads(cx: &mut Tes
         highlight_positions: Vec::new(),
         worktrees: Vec::new(),
         diff_stats: DiffStats::default(),
+        subagents: Vec::new(),
     };
 
     sidebar.read_with(cx, |sidebar, _| {
@@ -20615,6 +20623,434 @@ async fn test_unread_threads_are_persisted(cx: &mut TestAppContext) {
         assert!(
             !sidebar.restored_unread_threads.contains(&unknown_thread_id),
             "an unread thread that no longer exists is dropped"
+        );
+    });
+}
+
+#[test]
+fn test_finished_subagents_label_counts_failures() {
+    let subagent = |id: &str, status: AgentThreadStatus| SubagentSummary {
+        session_id: acp::SessionId::new(id),
+        title: id.to_string().into(),
+        status,
+    };
+    assert_eq!(Sidebar::finished_subagents_label(&[]), None);
+    assert_eq!(
+        Sidebar::finished_subagents_label(&[
+            subagent("running", AgentThreadStatus::Running),
+            subagent("waiting", AgentThreadStatus::WaitingForConfirmation),
+        ]),
+        None
+    );
+    assert_eq!(
+        Sidebar::finished_subagents_label(&[
+            subagent("failed", AgentThreadStatus::Error),
+            subagent("also-failed", AgentThreadStatus::Error),
+        ])
+        .as_deref(),
+        Some("2 finished (2 failed)")
+    );
+    assert_eq!(
+        Sidebar::finished_subagents_label(&[
+            subagent("running", AgentThreadStatus::Running),
+            subagent("waiting", AgentThreadStatus::WaitingForConfirmation),
+            subagent("done", AgentThreadStatus::Completed),
+            subagent("failed", AgentThreadStatus::Error),
+            subagent("also-done", AgentThreadStatus::Completed),
+        ])
+        .as_deref(),
+        Some("3 finished (1 failed)")
+    );
+}
+
+#[gpui::test]
+async fn test_thread_lists_its_subagents(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let connection = StubAgentConnection::new().with_supports_load_session(true);
+    connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+        acp_v1::ContentChunk::new("Done".into()),
+    )]);
+    open_thread_with_connection(&panel, connection, cx);
+    send_message(&panel, cx);
+    let parent_session_id = active_session_id(&panel, cx);
+    save_test_thread_metadata(&parent_session_id, &project, cx).await;
+
+    let parent_subagents = |cx: &mut VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, _cx| {
+            sidebar
+                .contents
+                .entries
+                .iter()
+                .find_map(|entry| match entry {
+                    ListEntry::Thread(thread)
+                        if thread.metadata.session_id.as_ref() == Some(&parent_session_id) =>
+                    {
+                        Some((
+                            thread.metadata.thread_id,
+                            thread
+                                .subagents
+                                .iter()
+                                .map(|subagent| (subagent.session_id.clone(), subagent.status))
+                                .collect::<Vec<_>>(),
+                            sidebar.subagent_row_counts(thread),
+                        ))
+                    }
+                    _ => None,
+                })
+                .expect("Expected parent thread entry in sidebar")
+        })
+    };
+    let (parent_thread_id, subagents, row_counts) = parent_subagents(cx);
+    assert!(subagents.is_empty());
+    assert_eq!(row_counts, (0, 0));
+
+    let subagent_session_id = acp::SessionId::new("subagent-session");
+    let parent_thread = cx.update(|_, cx| panel.read(cx).active_agent_thread(cx).unwrap());
+    let subagent = cx
+        .update(|_, cx| {
+            let parent = parent_thread.read(cx);
+            parent.connection().clone().load_session(
+                subagent_session_id.clone(),
+                parent.project().clone(),
+                PathList::default(),
+                None,
+                cx,
+            )
+        })
+        .await
+        .expect("subagent session");
+    parent_thread.update(cx, |thread: &mut AcpThread, cx| {
+        thread.register_subagent(subagent, cx);
+    });
+    cx.run_until_parked();
+
+    let (_, subagents, row_counts) = parent_subagents(cx);
+    assert_eq!(
+        subagents,
+        vec![(subagent_session_id.clone(), AgentThreadStatus::Completed)],
+        "spawning a subagent should rebuild the sidebar"
+    );
+    assert_eq!(
+        row_counts,
+        (0, 1),
+        "finished subagents start collapsed behind a single row"
+    );
+
+    let subagent_thread = panel.read_with(cx, |panel, cx| {
+        panel
+            .active_conversation_view()
+            .and_then(|conversation| conversation.read(cx).thread_view(&subagent_session_id))
+            .map(|thread_view| thread_view.read(cx).thread.clone())
+            .expect("Expected subagent thread to be loaded into the conversation")
+    });
+    // Dropping the authorization task would cancel the request.
+    let _authorization_task = cx.update(|_, cx| {
+        subagent_thread.update(cx, |thread, cx| {
+            thread
+                .request_tool_call_authorization(
+                    acp_v1::ToolCall::new(
+                        acp_v1::ToolCallId::new("subagent-tool-call"),
+                        "Subagent Tool",
+                    )
+                    .kind(acp_v1::ToolKind::Edit)
+                    .into(),
+                    PermissionOptions::Flat(vec![acp_v2::PermissionOption::new(
+                        acp_v2::PermissionOptionId::new("allow-subagent"),
+                        "Allow",
+                        acp_v2::PermissionOptionKind::AllowOnce,
+                    )]),
+                    acp_thread::AuthorizationKind::PermissionGrant,
+                    cx,
+                )
+                .unwrap()
+        })
+    });
+    cx.run_until_parked();
+    let (_, subagents, _) = parent_subagents(cx);
+    assert_eq!(
+        subagents,
+        vec![(
+            subagent_session_id.clone(),
+            AgentThreadStatus::WaitingForConfirmation
+        )],
+        "a subagent's permission request should rebuild the sidebar"
+    );
+    let finished_label = |cx: &mut VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, _cx| {
+            sidebar
+                .contents
+                .entries
+                .iter()
+                .find_map(|entry| match entry {
+                    ListEntry::Thread(thread) if thread.metadata.thread_id == parent_thread_id => {
+                        Some(Sidebar::finished_subagents_label(&thread.subagents))
+                    }
+                    _ => None,
+                })
+                .expect("Expected parent thread entry in sidebar")
+        })
+    };
+    let (_, _, row_counts) = parent_subagents(cx);
+    assert_eq!(
+        row_counts,
+        (1, 0),
+        "an in-progress subagent is listed directly"
+    );
+    assert_eq!(finished_label(cx), None);
+
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.expanded_subagent_threads.insert(parent_thread_id);
+        sidebar.update_entries(cx);
+    });
+    let (_, _, row_counts) = parent_subagents(cx);
+    assert_eq!(
+        row_counts,
+        (1, 0),
+        "expanding with nothing finished adds no toggle row"
+    );
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.expanded_subagent_threads.remove(&parent_thread_id);
+        sidebar.update_entries(cx);
+    });
+
+    subagent_thread.update(cx, |thread, cx| {
+        thread.authorize_tool_call(
+            acp_v2::ToolCallId::new("subagent-tool-call"),
+            acp_thread::SelectedPermissionOutcome::new(
+                acp_v2::PermissionOptionId::new("allow-subagent"),
+                acp_v2::PermissionOptionKind::AllowOnce,
+            ),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let (_, _, row_counts) = parent_subagents(cx);
+    assert_eq!(
+        row_counts,
+        (0, 1),
+        "once its permission is granted, an idle subagent's row turns into the finished row"
+    );
+
+    request_test_tool_authorization(&subagent_thread, "second-tool-call", "allow-again", cx);
+    cx.run_until_parked();
+    let (_, _, row_counts) = parent_subagents(cx);
+    assert_eq!(row_counts, (1, 0));
+
+    let finished_session_id = acp::SessionId::new("finished-subagent-session");
+    let finished_subagent = cx
+        .update(|_, cx| {
+            let parent = parent_thread.read(cx);
+            parent.connection().clone().load_session(
+                finished_session_id.clone(),
+                parent.project().clone(),
+                PathList::default(),
+                None,
+                cx,
+            )
+        })
+        .await
+        .expect("finished subagent session");
+    parent_thread.update(cx, |thread: &mut AcpThread, cx| {
+        thread.register_subagent(finished_subagent, cx);
+    });
+    cx.run_until_parked();
+    let (_, _, row_counts) = parent_subagents(cx);
+    assert_eq!(
+        row_counts,
+        (1, 1),
+        "the in-progress subagent stays listed above the collapsed finished row"
+    );
+    assert_eq!(finished_label(cx).as_deref(), Some("1 finished"));
+
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.expanded_subagent_threads.insert(parent_thread_id);
+        sidebar.update_entries(cx);
+    });
+    let (_, _, row_counts) = parent_subagents(cx);
+    assert_eq!(
+        row_counts,
+        (1, 2),
+        "expanding lists the finished subagents too"
+    );
+
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.expanded_subagent_threads.remove(&parent_thread_id);
+        sidebar.update_entries(cx);
+    });
+    let (_, _, row_counts) = parent_subagents(cx);
+    assert_eq!(
+        row_counts,
+        (1, 1),
+        "collapsing hides the finished subagents again"
+    );
+
+    subagent_thread.update(cx, |thread, cx| {
+        thread.authorize_tool_call(
+            acp_v2::ToolCallId::new("second-tool-call"),
+            acp_thread::SelectedPermissionOutcome::new(
+                acp_v2::PermissionOptionId::new("allow-again"),
+                acp_v2::PermissionOptionKind::AllowOnce,
+            ),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let (_, _, row_counts) = parent_subagents(cx);
+    assert_eq!(
+        row_counts,
+        (0, 1),
+        "once its permission is granted, an idle subagent moves behind the finished row"
+    );
+    assert_eq!(finished_label(cx).as_deref(), Some("2 finished"));
+
+    let (metadata, workspace) = sidebar.read_with(cx, |sidebar, _cx| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::Thread(thread) if thread.metadata.thread_id == parent_thread_id => {
+                    match &thread.workspace {
+                        ThreadEntryWorkspace::Open(workspace) => {
+                            Some((thread.metadata.clone(), workspace.clone()))
+                        }
+                        ThreadEntryWorkspace::Closed { .. } => None,
+                    }
+                }
+                _ => None,
+            })
+            .expect("Expected the parent thread in an open workspace")
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.activate_subagent(
+            metadata.clone(),
+            &workspace,
+            subagent_session_id.clone(),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let shown_session_id = |cx: &mut VisualTestContext| {
+        panel.read_with(cx, |panel, cx| {
+            panel
+                .active_conversation_view()
+                .and_then(|conversation| conversation.read(cx).active_thread())
+                .map(|thread_view| thread_view.read(cx).thread.read(cx).session_id().clone())
+        })
+    };
+    assert_eq!(shown_session_id(cx), Some(subagent_session_id));
+
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.activate_thread(metadata, &workspace, false, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        shown_session_id(cx),
+        Some(parent_session_id),
+        "activating the parent thread leaves the subagent"
+    );
+}
+
+#[gpui::test]
+async fn test_activating_parent_after_switching_away_leaves_subagent(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let connection = StubAgentConnection::new().with_supports_load_session(true);
+    connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+        acp_v1::ContentChunk::new("Done".into()),
+    )]);
+    open_thread_with_connection(&panel, connection, cx);
+    send_message(&panel, cx);
+    let parent_session_id = active_session_id(&panel, cx);
+    save_test_thread_metadata(&parent_session_id, &project, cx).await;
+
+    let subagent_session_id = acp::SessionId::new("subagent-session");
+    let parent_thread = cx.update(|_, cx| panel.read(cx).active_agent_thread(cx).unwrap());
+    let subagent = cx
+        .update(|_, cx| {
+            let parent = parent_thread.read(cx);
+            parent.connection().clone().load_session(
+                subagent_session_id.clone(),
+                parent.project().clone(),
+                PathList::default(),
+                None,
+                cx,
+            )
+        })
+        .await
+        .expect("subagent session");
+    parent_thread.update(cx, |thread: &mut AcpThread, cx| {
+        thread.register_subagent(subagent, cx);
+    });
+    cx.run_until_parked();
+
+    let parent_metadata = cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&parent_session_id)
+            .cloned()
+            .expect("parent thread metadata should be saved")
+    });
+    let parent_thread_id = parent_metadata.thread_id;
+    let workspace = multi_workspace.read_with(cx, |multi_workspace, _cx| {
+        multi_workspace.workspace().clone()
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.activate_subagent(
+            parent_metadata.clone(),
+            &workspace,
+            subagent_session_id.clone(),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    let other_connection = StubAgentConnection::new();
+    other_connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+        acp_v1::ContentChunk::new("Other".into()),
+    )]);
+    open_thread_with_connection(&panel, other_connection, cx);
+    send_message(&panel, cx);
+    let other_session_id = active_session_id(&panel, cx);
+    assert_ne!(other_session_id, parent_session_id);
+    let retained_parent_shows = panel.read_with(cx, |panel, cx| {
+        panel
+            .conversation_view_for_id(&parent_thread_id, cx)
+            .and_then(|conversation| conversation.read(cx).active_thread())
+            .map(|thread_view| thread_view.read(cx).thread.read(cx).session_id().clone())
+    });
+    assert_eq!(
+        retained_parent_shows,
+        Some(subagent_session_id),
+        "the parent's conversation is retained with its subagent shown"
+    );
+
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.activate_thread(parent_metadata, &workspace, false, window, cx);
+    });
+    cx.run_until_parked();
+    let shown_session_id = panel.read_with(cx, |panel, cx| {
+        panel
+            .active_conversation_view()
+            .and_then(|conversation| conversation.read(cx).active_thread())
+            .map(|thread_view| thread_view.read(cx).thread.read(cx).session_id().clone())
+    });
+    assert_eq!(shown_session_id, Some(parent_session_id));
+    sidebar.read_with(cx, |sidebar, _cx| {
+        assert!(
+            sidebar
+                .active_entry
+                .as_ref()
+                .is_some_and(|entry| entry.is_active_thread(&parent_thread_id))
         );
     });
 }
