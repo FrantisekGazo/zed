@@ -268,7 +268,7 @@ impl StatusBar {
                     Tooltip::for_action("Open Threads Sidebar", &ToggleWorkspaceSidebar, cx)
                 })
                 .on_click(move |_, window, cx| {
-                    if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
+                    if let Some(multi_workspace) = crate::multi_workspace_for_window(window, cx) {
                         multi_workspace.update(cx, |multi_workspace, cx| {
                             multi_workspace.toggle_sidebar(window, cx);
                         });

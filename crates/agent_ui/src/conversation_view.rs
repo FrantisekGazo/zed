@@ -3651,7 +3651,7 @@ impl ConversationView {
             return false;
         }
 
-        if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
+        if let Some(multi_workspace) = workspace::multi_workspace_for_window(window, cx) {
             let include_threads_list =
                 !AgentSettings::get_global(cx).notify_when_threads_sidebar_open;
             self.is_visible(&multi_workspace, include_threads_list, cx)
@@ -3665,7 +3665,7 @@ impl ConversationView {
     #[cfg(feature = "audio")]
     fn play_notification_sound(&self, window: &Window, cx: &mut Context<Self>) {
         let visible = window.is_window_active()
-            && if let Some(mw) = window.root::<MultiWorkspace>().flatten() {
+            && if let Some(mw) = workspace::multi_workspace_for_window(window, cx) {
                 self.is_visible(&mw, true, cx)
             } else {
                 self.workspace
@@ -3785,7 +3785,7 @@ impl ConversationView {
         let workspace = self.workspace.clone();
         let agent = self.connection_key.clone();
         let view = cx.weak_entity();
-        let handle = window.window_handle().downcast::<MultiWorkspace>();
+        let handle = workspace::multi_workspace_window(window, cx);
         let project_name = workspace.upgrade().and_then(|workspace| {
             workspace
                 .read(cx)
@@ -3845,7 +3845,7 @@ impl ConversationView {
             };
         self.notification_subscriptions
             .push(cx.observe_window_activation(window, dismiss_if_visible));
-        if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
+        if let Some(multi_workspace) = workspace::multi_workspace_for_window(window, cx) {
             self.notification_subscriptions.push(cx.observe_in(
                 &multi_workspace,
                 window,
