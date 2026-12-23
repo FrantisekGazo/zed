@@ -1302,6 +1302,11 @@ impl ConversationView {
         self.agent_server_store.update(cx, |store, _| {
             store.approve_agent_update(&agent_id);
         });
+        // Agents may save a session only once it has messages, so loading the empty one on
+        // the new version, or on the old one after Stop, fails with "Resource not found".
+        let resume_session = self
+            .root_thread_view()
+            .is_some_and(|view| !view.read(cx).thread.read(cx).entries().is_empty());
         // The shared connection may already run the newer version, after another thread
         // updated it.
         if self
@@ -1310,10 +1315,11 @@ impl ConversationView {
             .new_version_available(&self.connection_key)
             .is_some()
         {
-            self.retry_connection(window, cx);
-        } else {
-            self.reset(window, cx);
+            self.connection_store.update(cx, |store, cx| {
+                store.restart_connection(self.connection_key.clone(), self.agent.clone(), cx);
+            });
         }
+        self.restart(resume_session, window, cx);
     }
 
     /// Stops installing an approved update and reconnects to the older installed version,
@@ -1338,13 +1344,18 @@ impl ConversationView {
     }
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restart(true, window, cx);
+    }
+
+    /// Like [`Self::reset`], but `resume_session: false` starts the thread on a new session.
+    fn restart(&mut self, resume_session: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (resume_session_id, work_dirs, title) = self
             .root_thread_view()
             .map(|thread_view| {
                 let tv = thread_view.read(cx);
                 let thread = tv.thread.read(cx);
                 (
-                    Some(thread.session_id().clone()),
+                    resume_session.then(|| thread.session_id().clone()),
                     thread.work_dirs().cloned(),
                     thread.title(),
                 )
@@ -1371,6 +1382,10 @@ impl ConversationView {
                 (session_id, work_dirs, title)
             });
 
+        if !resume_session {
+            // Later resets, e.g. after Stop or Retry, must not load the old session either.
+            self.root_session_id = None;
+        }
         self.clear_resolved_request_elicitations(cx);
         self.loading_status = None;
 
@@ -11891,10 +11906,12 @@ pub(crate) mod tests {
                 assert!(matches!(view.server_state, ServerState::Connected(_)));
             });
         }
-        assert_eq!(
-            conversation_view.read_with(cx, |view, _| view.root_session_id.clone()),
-            session_id,
-            "the thread reopens its session"
+        let new_session_id =
+            conversation_view.read_with(cx, |view, _| view.root_session_id.clone());
+        assert!(new_session_id.is_some());
+        assert_ne!(
+            new_session_id, session_id,
+            "an empty thread starts a new session instead of loading one the agent never saved"
         );
         assert!(cx.debug_bounds("new-version-callout").is_some());
     }
